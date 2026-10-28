@@ -1,0 +1,81 @@
+"""Text-to-speech engines: macOS `say`, Microsoft Edge neural voices (free), ElevenLabs, OpenAI."""
+from __future__ import annotations
+
+import asyncio
+import re
+import subprocess
+import tempfile
+import threading
+
+import requests
+
+from ..config import Config
+
+_current: subprocess.Popen | None = None
+_lock = threading.Lock()
+
+
+def _clean(text: str) -> str:
+    text = re.sub(r"```.*?```", " code omitted ", text, flags=re.S)
+    text = re.sub(r"https?://\S+", "link", text)
+    return re.sub(r"[*_#`>|]", "", text).strip()
+
+
+def _play(path: str) -> None:
+    global _current
+    with _lock:
+        _current = subprocess.Popen(["afplay", path])
+    _current.wait()
+
+
+def stop() -> None:
+    if _current and _current.poll() is None:
+        _current.terminate()
+
+
+def _say(text: str) -> None:
+    global _current
+    voice = Config.SAY_VOICE
+    with _lock:
+        _current = subprocess.Popen(["say", "-r", str(Config.TTS_RATE)] + (["-v", voice] if voice else []) + [text])
+    _current.wait()
+
+
+def _edge(text: str) -> None:
+    import edge_tts
+    path = tempfile.mktemp(suffix=".mp3")
+    asyncio.run(edge_tts.Communicate(text, Config.TTS_VOICE, rate="+8%").save(path))
+    _play(path)
+
+
+def _elevenlabs(text: str) -> None:
+    r = requests.post(f"https://api.elevenlabs.io/v1/text-to-speech/{Config.ELEVENLABS_VOICE_ID}",
+                      headers={"xi-api-key": Config.ELEVENLABS_API_KEY},
+                      json={"text": text, "model_id": "eleven_flash_v2_5"}, timeout=60)
+    r.raise_for_status()
+    path = tempfile.mktemp(suffix=".mp3")
+    open(path, "wb").write(r.content)
+    _play(path)
+
+
+def _openai(text: str) -> None:
+    r = requests.post("https://api.openai.com/v1/audio/speech", headers={"Authorization": f"Bearer {Config.OPENAI_API_KEY}"},
+                      json={"model": "gpt-4o-mini-tts", "voice": Config.OPENAI_TTS_VOICE, "input": text}, timeout=60)
+    r.raise_for_status()
+    path = tempfile.mktemp(suffix=".mp3")
+    open(path, "wb").write(r.content)
+    _play(path)
+
+
+ENGINES = {"say": _say, "edge": _edge, "elevenlabs": _elevenlabs, "openai": _openai}
+
+
+def speak(text: str) -> None:
+    text = _clean(text)
+    if not text:
+        return
+    try:
+        ENGINES.get(Config.TTS_ENGINE, _say)(text)
+    except Exception as e:  # fall back to the always-available macOS voice
+        print(f"[tts] {Config.TTS_ENGINE} failed ({e}); using macOS say")
+        _say(text)

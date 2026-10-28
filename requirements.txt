@@ -1,0 +1,33 @@
+# ---- Core ----
+openai>=1.40            # one client for OpenAI / Gemini / Claude / Groq / OpenRouter / Ollama
+python-dotenv>=1.0
+rich>=13.7
+requests>=2.31
+beautifulsoup4>=4.12
+python-dateutil>=2.9
+psutil>=5.9
+ddgs>=9.0               # free DuckDuckGo web search (no key)
+pypdf>=4.0
+python-docx>=1.1
+Send2Trash>=1.8
+
+# ---- Computer control (mouse/keyboard/screen + Apple Vision OCR) ----
+pyautogui>=0.9.54
+Pillow>=10.0
+pyobjc-core>=10.0
+pyobjc-framework-Quartz>=10.0
+pyobjc-framework-Vision>=10.0
+
+# ---- Voice ----
+SpeechRecognition>=3.10
+PyAudio>=0.2.14         # needs: brew install portaudio
+edge-tts>=6.1           # free natural neural voices
+openwakeword>=0.6       # free "hey jarvis" wake word
+numpy<2.3
+# Optional extras (uncomment if you use them):
+# pvporcupine>=3.0      # WAKE_WORD_ENGINE=porcupine
+# pvrecorder>=1.2
+# faster-whisper>=1.0   # STT_ENGINE=whisper_local (offline speech recognition)
+
+# ---- Telegram remote control ----
+python-telegram-bot>=21.0

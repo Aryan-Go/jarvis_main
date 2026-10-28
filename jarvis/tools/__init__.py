@@ -1,0 +1,13 @@
+"""Importing this package registers every tool."""
+from . import (  # noqa: F401
+    computer,
+    email_tools,
+    files,
+    media,
+    memory_tools,
+    messaging,
+    productivity,
+    system,
+    web,
+)
+from .registry import TOOLS, run_tool  # noqa: F401
