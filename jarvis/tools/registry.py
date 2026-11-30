@@ -75,11 +75,39 @@ def run_tool(name: str, args_json: str | dict) -> str:
         if args is None or not isinstance(args, dict):
             args = {}
         cleaned_args = {}
+        unused_args = {}
+        props = t.schema.get("properties", {})
+        sig = inspect.signature(t.func)
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        valid_params = set(sig.parameters.keys())
         for k, v in args.items():
-            if v in ("None", "null"):
+            if not accepts_var_kw and k not in valid_params:
+                unused_args[k] = v
+                continue
+            if v in ("None", "null", None):
                 cleaned_args[k] = None
-            else:
-                cleaned_args[k] = v
+                continue
+            jtype = props.get(k, {}).get("type")
+            if jtype == "integer" and isinstance(v, str):
+                try:
+                    v = int(float(v))
+                except ValueError:
+                    pass
+            elif jtype == "number" and isinstance(v, str):
+                try:
+                    v = float(v)
+                except ValueError:
+                    pass
+            elif jtype == "boolean" and isinstance(v, str):
+                if v.lower() in ("true", "1", "yes"):
+                    v = True
+                elif v.lower() in ("false", "0", "no"):
+                    v = False
+            cleaned_args[k] = v
+        if not accepts_var_kw and len(unused_args) == 1:
+            missing_req = [r for r in t.schema.get("required", []) if r not in cleaned_args]
+            if len(missing_req) == 1:
+                cleaned_args[missing_req[0]] = next(iter(unused_args.values()))
         result = t.func(**cleaned_args)
         if result is None:
             return "Done."

@@ -46,6 +46,23 @@ class VoiceController:
         self._stop_event = threading.Event()
         self._wake_interrupt = threading.Event()
         self._listeners: list[Callable[[str, str], None]] = []
+        self._msg_listeners: list[Callable[[str, str], None]] = []
+        self.agent_lock = threading.Lock()  # serialises voice + typed requests
+        self.on_stop: Callable[[], None] | None = None
+
+    def subscribe_messages(self, callback: Callable[[str, str], None]) -> None:
+        with self._lock:
+            self._msg_listeners.append(callback)
+
+    def emit_message(self, role: str, text: str) -> None:
+        """Broadcast a transcript line (role: user / assistant / tool / system)."""
+        with self._lock:
+            listeners = list(self._msg_listeners)
+        for cb in listeners:
+            try:
+                cb(role, text)
+            except Exception:
+                pass
 
     def subscribe(self, callback: Callable[[str, str], None]) -> None:
         with self._lock:
@@ -148,7 +165,10 @@ class VoiceController:
             self._pause_event.set()
             self._wake_interrupt.set()
         tts.stop()
-        AppHelper.callAfter(AppHelper.stopEventLoop)
+        if self.on_stop is not None:
+            self.on_stop()
+        else:
+            AppHelper.callAfter(AppHelper.stopEventLoop)
 
 
 class NotchPillView(AppKit.NSView):

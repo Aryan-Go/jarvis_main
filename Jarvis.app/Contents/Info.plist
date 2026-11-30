@@ -18,8 +18,8 @@
     <string>1.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
-    <key>LSUIElement</key>
-    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Jarvis requires microphone access to hear wake words and execute your voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>

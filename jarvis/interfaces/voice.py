@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import subprocess
 import threading
+import time
 
 from rich.console import Console
 from rich.panel import Panel
@@ -22,18 +23,18 @@ from .notch_ui import NotchUI, VoiceController
 
 console = Console()
 
+# Only match standalone assistant sleep/pause/dismissal phrases so real commands
+# like "pause the song", "stop the music", "mute volume", or "put my Mac to sleep"
+# are NEVER hijacked!
 SLEEP_WORDS = re.compile(
-    r"\b(goodbye|bye|bye jarvis|see you|go to sleep|sleep|sleep now|take a break|stop listening|pause|stand by|dismissed|that's all for now)\b",
+    r"^(?:hey\s+)?(?:jarvis[\s,]*)?(goodbye|bye|bye jarvis|see you|go to sleep|sleep now|take a break|stop listening|pause|pause jarvis|pause listening|pause assistant|stand by|dismissed|that's all for now)(?:[\s,]*jarvis)?[\s.!?]*$",
     re.I,
 )
 STOP_WORDS = re.compile(
-    r"\b(stop|cancel|never ?mind|that's all|thank you|thanks)\b",
+    r"^(?:hey\s+)?(?:jarvis[\s,]*)?(stop|cancel|never ?mind|that's all|thank you|thanks|nothing|no thanks)(?:[\s,]*jarvis)?[\s.!?]*$",
     re.I,
 )
-PAUSE_WORDS = re.compile(
-    r"\b(pause|stop listening|mute|take a break|go to sleep|sleep now|hold on|pause assistant)\b",
-    re.I,
-)
+PAUSE_WORDS = SLEEP_WORDS
 TERMINATE_WORDS = re.compile(
     r"\b(shut ?down jarvis completely|terminate jarvis|kill jarvis|exit application|exit voice)\b",
     re.I,
@@ -56,6 +57,7 @@ def make_voice_confirm(controller: VoiceController):
         tts.speak(f"Shall I go ahead and run {clean_name}? {str(detail)[:100]}")
         console.print(f"[yellow]Confirm {name}{args}? (say yes / no)[/]")
         controller.set_listening("🎙️ Say yes / no...")
+        controller.emit_message("system", f"Confirm {clean_name}? Say yes or no. {str(detail)[:100]}")
         ans = stt.listen(timeout=6, phrase_limit=5).lower()
         console.print(f"[dim]heard: {ans}[/]")
         return bool(re.search(r"\b(yes|yeah|yep|sure|go ahead|do it|confirm|ok|okay|haan|ha)\b", ans))
@@ -70,6 +72,8 @@ def on_event(kind: str, data: dict) -> None:
 
 def _voice_worker(agent: Agent, controller: VoiceController) -> None:
     """Background voice worker thread: handles listening, speech-to-text, LLM, and TTS."""
+    # Preload Whisper model in background so first utterance is fast
+    stt.preload()
     # Announce readiness
     controller.set_speaking("🔊 Jarvis online...")
     tts.speak(f"{Config.ASSISTANT_NAME} online. Ready for your order, {Config.USER_NAME}.")
@@ -120,9 +124,15 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                     else:
                         continue
 
-            # 4. Handle captured voice command & follow-up loop
-            while text and not controller.is_paused() and not controller.is_stopped():
+            # 4. Handle captured voice command & continuous listening loop
+            while not controller.is_paused() and not controller.is_stopped():
+                if not text:
+                    controller.set_listening("🎙️ Listening...")
+                    text = stt.listen(timeout=8)
+                    continue
+
                 console.print(f"[bold green]You:[/] {text}")
+                controller.emit_message("user", text)
 
                 # Check for explicit termination
                 if TERMINATE_WORDS.search(text):
@@ -138,8 +148,8 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                     controller.pause()
                     break
 
-                # Check for conversational dismissal
-                if STOP_WORDS.fullmatch(text.strip(" .!")) or (STOP_WORDS.search(text) and len(text.split()) <= 3):
+                # Check for conversational dismissal (only standalone, never e.g. "stop the music")
+                if STOP_WORDS.fullmatch(text.strip()):
                     tts.speak("Very well.")
                     break
 
@@ -147,18 +157,27 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                 controller.set_thinking("🧠 Thinking...")
                 with console.status("[cyan]Executing your order...", spinner="dots"):
                     try:
-                        answer = agent.run(text)
+                        with controller.agent_lock:
+                            answer = agent.run(text)
                     except Exception as e:
                         answer = f"Sorry, something went wrong: {e}"
 
-                console.print(f"[bold cyan]{Config.ASSISTANT_NAME}:[/] {answer}")
-                controller.set_speaking("🔊 Speaking...")
-                tts.speak(answer)
-                _chime("Pop")
+                if agent.is_cancelled():
+                    agent.clear_cancel()
+                    controller.set_listening("🎙️ Listening...")
+                    text = stt.listen(timeout=8)
+                    continue
 
-                # Follow-up window: user can respond without repeating wake word
+                console.print(f"[bold cyan]{Config.ASSISTANT_NAME}:[/] {answer}")
+                controller.emit_message("assistant", answer)
+                if not agent.last_ran_tools or agent.last_failed:
+                    controller.set_speaking("🔊 Speaking...")
+                    tts.speak(answer)
+                    _chime("Pop")
+
+                # Stay in continuous listening mode so user can give follow-up commands anytime
                 controller.set_listening("🎙️ Listening...")
-                text = stt.listen(timeout=Config.FOLLOW_UP_SECONDS)
+                text = stt.listen(timeout=8)
 
             if not controller.is_paused() and not controller.is_stopped():
                 _chime("Bottle")
@@ -169,8 +188,14 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                 break
 
 
-def run_voice() -> None:
-    """Run Jarvis in voice assistant mode with Mac Notch Button and Menu Bar controls."""
+def run_voice(ui: str = "app") -> None:
+    """Run Jarvis voice mode. ui="app" opens the windowed desktop app; ui="notch" uses the old notch pill."""
+    if ui == "app":
+        from .desktop_app import run_desktop_app
+
+        run_desktop_app()
+        return
+
     controller = VoiceController()
     agent = Agent("voice", confirm=make_voice_confirm(controller), on_event=on_event)
     productivity.on_timer_fire.append(lambda msg: tts.speak(f"{Config.USER_NAME}, {msg}"))

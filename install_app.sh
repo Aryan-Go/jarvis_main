@@ -56,8 +56,8 @@ cat << 'EOF' > "$LOCAL_APP/Contents/Info.plist"
     <string>1.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
-    <key>LSUIElement</key>
-    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Jarvis requires microphone access to hear wake words and execute your voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
@@ -105,13 +105,13 @@ echo "🔒 Checking macOS permissions..."
 
 # 9. Launch Jarvis.app
 echo "🚀 Launching Jarvis.app..."
-open "$TARGET_APP" 2>/dev/null || true
+[ -z "$NO_LAUNCH" ] && open "$TARGET_APP" 2>/dev/null || true
 
 echo "============================================================"
 echo "🎉 Jarvis has been permanently built as a native Mac App!"
 echo "📍 App Path: $TARGET_APP"
 echo "🔄 Auto-starts: Configured in Login Items on system boot/login"
 echo "⚡ Permanent: Terminal can be closed, Jarvis remains active"
-echo "🎙️ Notch UI: Sleek camera notch capsule active"
+echo "🪟 App window: Dock icon + chat window (legacy notch: main.py --notch)"
 echo "📝 Live Logs: tail -f data/jarvis_app.log"
 echo "============================================================"

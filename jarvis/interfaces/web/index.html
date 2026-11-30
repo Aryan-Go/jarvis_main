@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jarvis</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #12151c; --panel2: #181c25; --line: #232837;
+    --text: #e8ebf2; --muted: #8a91a3; --accent: #30d158;
+    --user: #2b5cff; --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; -webkit-font-smoothing: antialiased; }
+  body { display: flex; flex-direction: column; }
+
+  header { display: flex; align-items: center; gap: 14px; padding: 18px 20px 14px;
+    border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #11141b, var(--bg)); }
+  .orb { width: 44px; height: 44px; border-radius: 50%; flex: none; position: relative;
+    background: radial-gradient(circle at 35% 30%, #fff8, transparent 45%), var(--accent);
+    box-shadow: 0 0 22px var(--accent); transition: background .4s, box-shadow .4s; }
+  .orb::after { content: ""; position: absolute; inset: -6px; border-radius: 50%;
+    border: 2px solid var(--accent); opacity: .5; animation: pulse 2s infinite; }
+  @keyframes pulse { 0% { transform: scale(.9); opacity: .6 } 100% { transform: scale(1.35); opacity: 0 } }
+  .title h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: .2px; }
+  .title p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+  .spacer { flex: 1; }
+  .iconbtn { width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--text); cursor: pointer; font-size: 15px;
+    display: grid; place-items: center; transition: background .15s; }
+  .iconbtn:hover { background: var(--panel2); }
+
+  #chat { flex: 1; overflow-y: auto; padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 10px; }
+  .empty { margin: auto; text-align: center; color: var(--muted); max-width: 280px; }
+  .empty b { color: var(--text); display: block; font-size: 15px; margin-bottom: 6px; }
+  .msg { max-width: 84%; padding: 10px 14px; border-radius: var(--radius); white-space: pre-wrap;
+    word-wrap: break-word; animation: in .18s ease-out; }
+  @keyframes in { from { opacity: 0; transform: translateY(4px) } to { opacity: 1 } }
+  .user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 5px; }
+  .assistant { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); border-bottom-left-radius: 5px; }
+  .tool, .system { align-self: center; max-width: 92%; font-size: 12px; color: var(--muted);
+    background: transparent; padding: 2px 8px; }
+  .tool::before { content: "⚙ "; }
+  .typing { align-self: flex-start; color: var(--muted); font-size: 12.5px; padding: 0 6px; display: none; }
+  .typing.on { display: block; }
+
+  footer { padding: 12px 14px 16px; border-top: 1px solid var(--line); background: var(--bg); }
+  .bar { display: flex; align-items: flex-end; gap: 8px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 6px 6px 6px 14px; }
+  .bar:focus-within { border-color: #3a4256; }
+  textarea { flex: 1; resize: none; border: 0; outline: 0; background: transparent; color: var(--text);
+    font: inherit; max-height: 120px; padding: 7px 0; }
+  .send { background: var(--user); border: 0; color: #fff; transition: background .15s, box-shadow .15s, transform .1s; }
+  .send.busy { background: #ff3b30; box-shadow: 0 0 14px rgba(255, 59, 48, .55); animation: busyPulse 1.4s infinite; }
+  .send.busy:hover { background: #ff5147; }
+  @keyframes busyPulse { 0%, 100% { box-shadow: 0 0 8px rgba(255, 59, 48, .45); } 50% { box-shadow: 0 0 18px rgba(255, 59, 48, .85); } }
+  .mic.live { background: var(--accent); color: #000; border-color: transparent; }
+  .mic.off { opacity: 0.55; border-color: #ff453a66; }
+  .row { display: flex; justify-content: space-between; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
+  .row label { cursor: pointer; user-select: none; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="orb" id="orb"></div>
+    <div class="title">
+      <h1 id="name">Jarvis</h1>
+      <p id="status">Starting…</p>
+    </div>
+    <div class="spacer"></div>
+    <button class="iconbtn" id="pauseBtn" title="Pause / resume listening">⏸</button>
+    <button class="iconbtn" id="stopBtn" title="Stop speaking">🔇</button>
+  </header>
+
+  <main id="chat">
+    <div class="empty" id="empty"><b>How can I help?</b>Say “Hey Jarvis”, press the mic, or type below.</div>
+  </main>
+  <div class="typing" id="typing">Jarvis is thinking…</div>
+
+  <footer>
+    <div class="bar">
+      <textarea id="input" rows="1" placeholder="Message Jarvis…"></textarea>
+      <button class="iconbtn mic" id="micBtn" title="Speak now">🎙</button>
+      <button class="iconbtn send" id="sendBtn" title="Send (Enter)">↑</button>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" id="speak" checked> Speak replies</label>
+      <span>Enter to send · Shift+Enter for newline</span>
+    </div>
+  </footer>
+
+<script>
+  const COLORS = { listening: "#30d158", paused: "#ff9f0a", thinking: "#bf5af2", speaking: "#0a84ff", confirm: "#ffd60a" };
+  const $ = (id) => document.getElementById(id);
+  const chat = $("chat"), input = $("input"), sendBtn = $("sendBtn");
+  let state = "listening";
+  let busy = false;
+
+  const api = () => (window.pywebview && window.pywebview.api) || null;
+
+  function updateSendButton() {
+    sendBtn.classList.toggle("busy", busy);
+    sendBtn.textContent = busy ? "⏸" : "↑";
+    sendBtn.title = busy ? "Stop Jarvis and listen" : "Send (Enter)";
+    $("typing").classList.toggle("on", busy);
+    chat.scrollTop = chat.scrollHeight;
+  }
+
+  window.jarvis = {
+    setState(s, text) {
+      state = s;
+      const c = COLORS[s] || COLORS.listening;
+      document.documentElement.style.setProperty("--accent", c);
+      $("status").textContent = (text || s).replace(/^\S+\s/, "");
+      $("pauseBtn").textContent = s === "paused" ? "▶" : "⏸";
+      const micBtn = $("micBtn");
+      micBtn.classList.toggle("live", s !== "paused");
+      micBtn.classList.toggle("off", s === "paused");
+      micBtn.title = s === "paused" ? "Turn mic on" : "Turn mic off";
+      if (s === "thinking" || s === "speaking") {
+        busy = true;
+        updateSendButton();
+      } else if (s === "listening" || s === "paused") {
+        busy = false;
+        updateSendButton();
+      }
+    },
+    addMessage(role, text) {
+      $("empty")?.remove();
+      const el = document.createElement("div");
+      el.className = "msg " + role;
+      el.textContent = text;
+      chat.appendChild(el);
+      chat.scrollTop = chat.scrollHeight;
+    },
+    setBusy(b) {
+      busy = !!b;
+      updateSendButton();
+    },
+  };
+
+  function send() {
+    if (busy) return;
+    const t = input.value.trim();
+    if (!t || !api()) return;
+    input.value = ""; autosize();
+    window.jarvis.setBusy(true);
+    api().send_text(t, $("speak").checked);
+  }
+  function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px"; }
+
+  input.addEventListener("input", autosize);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+  sendBtn.onclick = () => {
+    if (busy) {
+      window.jarvis.setBusy(false);
+      api()?.stop_and_listen();
+    } else {
+      send();
+    }
+  };
+  $("micBtn").onclick = () => api()?.toggle_pause();
+  $("pauseBtn").onclick = () => api()?.toggle_pause();
+  $("stopBtn").onclick = () => api()?.stop_speaking();
+
+  window.addEventListener("pywebviewready", async () => {
+    const info = await api().get_info();
+    $("name").textContent = info.name;
+    document.title = info.name;
+    $("input").placeholder = `Message ${info.name}…`;
+    window.jarvis.setState(info.state, info.status);
+    input.focus();
+  });
+</script>
+</body>
+</html>

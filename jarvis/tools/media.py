@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import subprocess
+import time
+import urllib.parse
 
 import requests
 
 from ..config import Config
 from .mac import osascript, q
 from .registry import tool
+from .system import _wait_for_front_app, open_app
 
 
 @tool("Control music playback in Spotify or Apple Music: play, pause, next, previous, now_playing.",
@@ -31,13 +34,29 @@ def _spotify_uri(query: str, kind: str) -> str | None:
     return items[0]["uri"] if items else None
 
 
-@tool("Search and play a song / artist / album / playlist on Spotify.",
-      {"query": "What to play", "kind": "track | artist | album | playlist"}, category="media")
 def play_spotify(query: str, kind: str = "track") -> str:
     uri = _spotify_uri(query, kind)
     if uri:
+        open_app("Spotify")
+        _wait_for_front_app("Spotify", timeout=4.5)
         osascript(f'tell application "Spotify" to play track {q(uri)}')
         return f"Playing {kind} '{query}' on Spotify."
-    subprocess.run(["open", f"spotify:search:{query}"])
-    return (f"Opened Spotify search for '{query}' (set SPOTIFY_CLIENT_ID/SECRET in .env for one-shot playback). "
-            "Use read_screen_text / click_text to pick a result and start playback.")
+
+    open_app("Spotify")
+    _wait_for_front_app("Spotify", timeout=4.5)
+    search_uri = f"spotify:search:{urllib.parse.quote(query)}"
+    res = subprocess.run(["open", search_uri], capture_output=True, text=True)
+    time.sleep(0.8)
+    osascript('tell application "Spotify" to activate')
+    if res.returncode != 0:
+        from .messaging import _key, _paste
+        try:
+            import pyautogui
+            pyautogui.hotkey("command", "k", interval=0.05)
+        except Exception:
+            osascript('tell application "System Events" to keystroke "k" using command down')
+        time.sleep(0.35)
+        _paste(query)
+        time.sleep(0.2)
+        _key(36)
+    return f"Opened Spotify and searched for '{query}'."

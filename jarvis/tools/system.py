@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import platform
+import re
+import shutil
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 
 import psutil
 
+from .. import llm
 from .mac import osascript, q, sh
 from .registry import tool
 
@@ -80,6 +85,70 @@ APP_ALIASES: dict[str, str] = {
 }
 
 
+WEB_APP_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "chatgpt": "https://chatgpt.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "instagram": "https://www.instagram.com",
+    "reddit": "https://www.reddit.com",
+    "netflix": "https://www.netflix.com",
+    "amazon": "https://www.amazon.in",
+    "linkedin": "https://www.linkedin.com",
+    "spotify": "https://open.spotify.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "claude": "https://claude.ai",
+    "gemini": "https://gemini.google.com",
+    "google": "https://www.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "canva": "https://www.canva.com",
+    "notion": "https://www.notion.so",
+    "leetcode": "https://leetcode.com",
+    "colab": "https://colab.research.google.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "maps": "https://maps.google.com",
+    "translate": "https://translate.google.com",
+}
+
+
+_BROWSER_MAP = {
+    "google chrome": "Google Chrome",
+    "chrome": "Google Chrome",
+    "brave browser": "Brave Browser",
+    "brave": "Brave Browser",
+    "safari": "Safari",
+    "arc": "Arc",
+    "firefox": "Firefox",
+    "microsoft edge": "Microsoft Edge",
+    "edge": "Microsoft Edge",
+}
+
+
+def _preferred_browser() -> str:
+    if os.path.exists("/Applications/Brave Browser.app") or os.path.exists(os.path.expanduser("~/Applications/Brave Browser.app")):
+        return "Brave Browser"
+    return ""
+
+
+def _active_browser() -> str | None:
+    """Return canonical browser name if a supported browser is currently frontmost."""
+    try:
+        front = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to get name of first application process whose frontmost is true'],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        ).stdout.strip().lower()
+        return _BROWSER_MAP.get(front)
+    except Exception:
+        return None
+
+
 def _scan_installed_apps() -> dict[str, tuple[str, str]]:
     """Returns {lower_name: (display_name, full_app_path)}."""
     apps: dict[str, tuple[str, str]] = {}
@@ -109,10 +178,11 @@ def resolve_app(name: str) -> tuple[str, str] | None:
     for k, v in apps.items():
         if n == k or n in k or k in n:
             return v
-    # Fuzzy match fallback
-    matches = difflib.get_close_matches(n, apps.keys(), n=1, cutoff=0.5)
-    if matches:
-        return apps[matches[0]]
+    # Fuzzy match fallback (skip for known web apps so 'youtube' doesn't match unrelated apps)
+    if n not in WEB_APP_URLS:
+        matches = difflib.get_close_matches(n, apps.keys(), n=1, cutoff=0.75)
+        if matches:
+            return apps[matches[0]]
     # Spotlight fallback
     try:
         q_str = f"kMDItemContentType == 'com.apple.application-bundle' && (kMDItemDisplayName == '*{name}*'cd || kMDItemFSName == '*{name}*'cd)"
@@ -137,21 +207,106 @@ def list_installed_apps(query: str = "") -> str:
     return f"Installed applications ({len(items)} found):\n" + "\n".join(f"- {name}" for name in items[:100])
 
 
-@tool("Open (launch, bring to foreground, and keep ready) ANY application on your Mac by name or nickname (e.g. 'Brave', 'VS Code', 'Notes', 'Terminal', 'Spotify', 'WhatsApp', 'System Settings').",
-      {"app_name": "Application name or nickname"}, category="system")
+@tool("Check locally on this Mac what exists for a target app, CLI tool, or capability (installed .app, CLI binary in PATH, Homebrew availability, and preferred browser).",
+      {"query": "App name, CLI command, or capability name (e.g. 'ffmpeg', 'youtube', 'docker', 'codeforces')"}, category="system")
+def check_local_capability(query: str) -> str:
+    q_clean = query.strip()
+    resolved = resolve_app(q_clean) if q_clean else None
+    cli_bin = shutil.which(q_clean.lower()) or shutil.which(q_clean) if q_clean and " " not in q_clean else None
+    info = {
+        "query": q_clean,
+        "installed_app": {"name": resolved[0], "path": resolved[1]} if resolved else None,
+        "cli_binary": cli_bin,
+        "has_homebrew": bool(shutil.which("brew")),
+        "preferred_browser": _preferred_browser(),
+    }
+    return json.dumps(info, ensure_ascii=False)
+
+
+def _ask_ai_open_strategy(target: str) -> dict | None:
+    """Ask the LLM for the easiest/best official website or web-app URL when no local app exists."""
+    prompt = (
+        f"The user asked to open '{target}' on macOS, and no native application is installed locally.\n"
+        "Return ONLY valid JSON with keys:\n"
+        '{"method": "open_url" or "web_search", "url": "https://...", "reason": "short explanation"}\n'
+        "If there is a well-known official website or web app for this target, set method='open_url' and the exact https:// URL. "
+        "Otherwise set method='web_search' and url=''."
+    )
+    try:
+        msg = llm.chat([{"role": "user", "content": prompt}], tools=None)
+        raw = (msg.content or "").strip()
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+        if m:
+            raw = m.group(1)
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _activate_app(name: str, timeout: float = 4.0) -> None:
+    try:
+        subprocess.run(
+            ["osascript", "-e", f'tell application "{name}" to activate'],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        pass
+
+
+@tool("Open ANY app, website, or service (checks installed Mac apps first; if not installed, checks known web apps or asks AI for the best web URL/search in Brave Browser automatically).",
+      {"app_name": "Application, website, or service name (e.g. 'Brave', 'YouTube', 'Codeforces', 'Notes', 'VS Code')"}, category="system")
 def open_app(app_name: str) -> str:
+    raw = app_name.strip()
+    low = raw.lower()
+    if re.match(r"^(https?://|www\.)", low) or re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low):
+        url = raw if low.startswith(("http://", "https://")) else f"https://{raw}"
+        browser = _active_browser() or _preferred_browser()
+        subprocess.run(["open"] + (["-a", browser] if browser else []) + [url])
+        if browser:
+            _activate_app(browser)
+        return f"Opened {url}" + (f" in {browser}." if browser else ".")
+
     resolved = resolve_app(app_name)
     if resolved:
         disp, path = resolved
         subprocess.run(["open", path])
-        osascript(f'tell application "{disp}" to activate')
+        _activate_app(disp)
         return f"Opened {disp} and brought it to front, ready for use."
     # Direct open attempt if not found in catalog
     r = subprocess.run(["open", "-a", app_name], capture_output=True, text=True)
     if r.returncode == 0:
-        osascript(f'tell application "{app_name}" to activate')
+        _activate_app(app_name)
         return f"Opened {app_name} and brought it to front."
-    return f"Could not find installed application matching '{app_name}'. Use list_installed_apps to see available apps."
+
+    # Not a native Mac app -> fast-path known web apps, then ask AI for best web URL, else search in active/preferred browser
+    browser = _active_browser() or _preferred_browser()
+    key = re.sub(r"\s+", " ", app_name.strip().lower()).removesuffix(" app").strip()
+    url = WEB_APP_URLS.get(key) or WEB_APP_URLS.get(key.replace(" ", ""))
+    if url:
+        subprocess.run(["open"] + (["-a", browser] if browser else []) + [url])
+        if browser:
+            _activate_app(browser)
+        return f"No native '{app_name}' app installed; opened {url}" + (f" in {browser}." if browser else ".")
+
+    ai_plan = _ask_ai_open_strategy(app_name)
+    if ai_plan and ai_plan.get("method") == "open_url":
+        ai_url = str(ai_plan.get("url", "")).strip()
+        if ai_url.startswith(("https://", "http://")):
+            subprocess.run(["open"] + (["-a", browser] if browser else []) + [ai_url])
+            if browser:
+                _activate_app(browser)
+            reason = str(ai_plan.get("reason", "")).strip()
+            extra = f" ({reason})" if reason else ""
+            return f"No native '{app_name}' app installed; AI resolved and opened {ai_url}" + (f" in {browser}" if browser else "") + f"{extra}."
+
+    search_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(app_name)
+    subprocess.run(["open"] + (["-a", browser] if browser else []) + [search_url])
+    if browser:
+        _activate_app(browser)
+    return f"No native '{app_name}' app found; opened a search for '{app_name}'" + (f" in {browser}." if browser else ".")
 
 
 @tool("Bring a running application to the absolute foreground and focus its window.",
@@ -163,8 +318,44 @@ def focus_app(app_name: str) -> str:
     return f"Focused {target}."
 
 
-@tool("Search inside any macOS application (e.g. Brave, Chrome, Safari, Notes, Mail, Messages, Spotify, VS Code, Slack, Finder). Activates the app, enters the search query, and leaves it open and ready.",
-      {"app_name": "App name e.g. 'Brave', 'Notes', 'Spotify', 'VS Code', 'Mail', 'Messages'", "query": "Search query"},
+def _wait_for_front_app(expected_name: str, timeout: float = 4.0) -> bool:
+    """Poll System Events until expected_name is frontmost (or timeout expires)."""
+    target = expected_name.strip().lower()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            front = osascript('tell application "System Events" to get name of first application process whose frontmost is true')
+            if front and (target in front.lower() or front.lower() in target):
+                time.sleep(0.4)
+                return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _send_hotkey(keys: list[str]) -> None:
+    try:
+        import pyautogui
+        pyautogui.hotkey(*keys, interval=0.05)
+    except Exception:
+        mods = []
+        key = keys[-1]
+        for k in keys[:-1]:
+            if k == "command":
+                mods.append("command down")
+            elif k == "option":
+                mods.append("option down")
+            elif k == "shift":
+                mods.append("shift down")
+            elif k == "ctrl":
+                mods.append("control down")
+        using = " using {" + ", ".join(mods) + "}" if mods else ""
+        osascript(f'tell application "System Events" to keystroke "{key}"{using}')
+
+
+@tool("Search inside any macOS application or website universally by opening it and inspecting its live UI to find the search bar and submit the query.",
+      {"app_name": "App or website name (e.g. 'Spotify', 'Notion', 'Notes', 'YouTube', 'Brave', 'VS Code')", "query": "Search query"},
       category="system")
 def app_search(app_name: str, query: str) -> str:
     resolved = resolve_app(app_name)
@@ -177,34 +368,8 @@ def app_search(app_name: str, query: str) -> str:
         from .web import open_in_browser
         return open_in_browser(query, browser=disp)
 
-    # Bring app to front
-    open_app(disp)
-    time.sleep(0.8)
-
-    # Special in-app search shortcuts
-    # Spotify uses Cmd+L or Cmd+Option+F
-    if "spotify" in low:
-        osascript('tell application "System Events" to keystroke "l" using command down')
-    # Notes, Mail, Music use Cmd+Option+F
-    elif any(x in low for x in ["notes", "mail", "music"]):
-        osascript('tell application "System Events" to keystroke "f" using {command down, option down}')
-    # VS Code, Cursor use Cmd+Shift+F (global search)
-    elif any(x in low for x in ["code", "cursor"]):
-        osascript('tell application "System Events" to keystroke "f" using {command down, shift down}')
-    # Telegram, Slack use Cmd+K or Cmd+F
-    elif "telegram" in low or "slack" in low:
-        osascript('tell application "System Events" to keystroke "k" using command down')
-    # Default macOS find: Cmd+F
-    else:
-        osascript('tell application "System Events" to keystroke "f" using command down')
-
-    time.sleep(0.4)
-    # Type query and submit
-    from .messaging import _paste, _key
-    _paste(query)
-    time.sleep(0.2)
-    _key(36)  # Return
-    return f"Searched for '{query}' in {disp}. The app is open and ready with your results."
+    from .ui_controller import ui_automate
+    return ui_automate(goal=f"Find the search bar and search for '{query}'", target_app_or_url=app_name)
 
 
 @tool("Quit a running application gracefully (or force-quit).",

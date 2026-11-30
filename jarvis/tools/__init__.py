@@ -7,7 +7,9 @@ from . import (  # noqa: F401
     memory_tools,
     messaging,
     productivity,
+    skill_tools,
     system,
+    ui_controller,
     web,
 )
 from .registry import TOOLS, run_tool  # noqa: F401

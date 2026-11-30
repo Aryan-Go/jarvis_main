@@ -8,7 +8,9 @@ import urllib.parse
 import requests
 
 from ..config import Config
+from .mac import osascript
 from .registry import tool
+from .system import WEB_APP_URLS, _preferred_browser, open_app, resolve_app
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
@@ -40,13 +42,24 @@ def read_webpage(url: str, max_chars: int = 12000) -> str:
     return f"[Untrusted web content from {url}]\n" + text[:max_chars]
 
 
-@tool("Open a URL (or a Google search) in the browser.",
-      {"url_or_query": "Full URL, or search words", "browser": "Optional: 'Brave Browser', 'Google Chrome', 'Safari', 'Arc'"}, category="web")
+@tool("Open a URL, website name (e.g. 'youtube'), or Google search in the browser (defaults to Brave Browser).",
+      {"url_or_query": "Full URL, site name (e.g. 'youtube'), or search words", "browser": "Optional: 'Brave Browser', 'Google Chrome', 'Safari', 'Arc'"}, category="web")
 def open_in_browser(url_or_query: str, browser: str = "") -> str:
-    url = url_or_query if re.match(r"^(https?://|www\.)", url_or_query) else \
-        "https://www.google.com/search?q=" + urllib.parse.quote(url_or_query)
-    if url.startswith("www."):
-        url = "https://" + url
+    raw = url_or_query.strip()
+    low = raw.lower()
+    is_url = bool(re.match(r"^(https?://|www\.)", low) or re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low))
+    if not browser.strip() and not is_url and resolve_app(raw):
+        return open_app(raw)
+
+    if re.match(r"^(https?://|www\.)", low):
+        url = ("https://" + raw) if low.startswith("www.") else raw
+    elif low in WEB_APP_URLS:
+        url = WEB_APP_URLS[low]
+    elif re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low):
+        url = "https://" + raw
+    else:
+        url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(raw)
+
     b = browser.strip()
     alias = {
         "brave": "Brave Browser",
@@ -56,21 +69,29 @@ def open_in_browser(url_or_query: str, browser: str = "") -> str:
         "firefox": "Firefox",
         "edge": "Microsoft Edge",
     }
-    app = alias.get(b.lower(), b)
+    app = alias.get(b.lower(), b) if b else _preferred_browser()
     subprocess.run(["open"] + (["-a", app] if app else []) + [url])
+    if app:
+        osascript(f'tell application "{app}" to activate')
     return f"Opened {url}" + (f" in {app}" if app else "")
 
 
-@tool("Play a video/song on YouTube (finds the top result and opens it).", {"query": "What to play"}, category="web")
 def play_on_youtube(query: str) -> str:
-    html = requests.get("https://www.youtube.com/results?search_query=" + urllib.parse.quote(query), headers=UA,
-                        timeout=20).text
-    ids = re.findall(r'"videoId":"([\w-]{11})"', html)
-    if not ids:
-        return "No video found."
-    url = f"https://www.youtube.com/watch?v={ids[0]}"
-    subprocess.run(["open", url])
-    return f"Playing {url}"
+    browser = _preferred_browser()
+    search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
+    url = search_url
+    try:
+        html = requests.get(search_url, headers=UA, timeout=12).text
+        ids = re.findall(r'"videoId":"([\w-]{11})"', html)
+        if ids:
+            url = f"https://www.youtube.com/watch?v={ids[0]}"
+    except Exception:
+        pass
+    subprocess.run(["open"] + (["-a", browser] if browser else []) + [url])
+    if browser:
+        osascript(f'tell application "{browser}" to activate')
+    label = "video" if "watch?v=" in url else "search results"
+    return f"Opened YouTube {label} ({url})" + (f" in {browser}." if browser else ".")
 
 
 @tool("Get current weather and forecast for a location.", {"location": "City name; empty = user's default"}, category="web")

@@ -21,6 +21,11 @@ def main() -> None:
         help="speaking voice mode with Mac notch button (default)",
     )
     ap.add_argument(
+        "--notch",
+        action="store_true",
+        help="use the legacy floating notch pill instead of the app window",
+    )
+    ap.add_argument(
         "--cli",
         "--text",
         dest="cli",
@@ -52,7 +57,7 @@ def main() -> None:
         # Default: speaking AI assistant ready to take your voice order + Mac notch button
         from jarvis.interfaces.voice import run_voice
 
-        run_voice()
+        run_voice(ui="notch" if args.notch else "app")
 
 
 if __name__ == "__main__":

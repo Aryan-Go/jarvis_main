@@ -28,12 +28,16 @@ def _int(name: str, default: int) -> int:
 # ---- LLM provider presets (all speak the OpenAI-compatible chat API) ----
 PROVIDERS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY"),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.0-flash", "GEMINI_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash", "GEMINI_API_KEY"),
     "anthropic": ("https://api.anthropic.com/v1/", "claude-sonnet-4-5", "ANTHROPIC_API_KEY"),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5", "OPENROUTER_API_KEY"),
     "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY"),
     "ollama": ("http://localhost:11434/v1", "llama3.2:latest", ""),
+    # NVIDIA-hosted open models (build.nvidia.com), e.g. Nemotron
+    "nvidia": ("https://integrate.api.nvidia.com/v1", "nvidia/llama-3.3-nemotron-super-49b-v1", "NVIDIA_API_KEY"),
+    # Nebius serverless inference (Token Factory) serving open models incl. NVIDIA Nemotron; override LLM_MODEL as needed
+    "nebius": ("https://api.tokenfactory.nebius.com/v1/", "nvidia/Llama-3_1-Nemotron-Ultra-253B-v1", "NEBIUS_API_KEY"),
 }
 
 
@@ -54,6 +58,22 @@ class Config:
     # Vision model (for "look at my screen"). Defaults to the main model.
     VISION_MODEL = _get("VISION_MODEL") or LLM_MODEL
     MAX_AGENT_STEPS = _int("MAX_AGENT_STEPS", 25)
+    OLLAMA_NUM_CTX = _int("OLLAMA_NUM_CTX", 4096)
+
+    # Fallback LLM (used automatically when primary is unconfigured or offline)
+    LLM_FALLBACK_PROVIDER = _get("LLM_FALLBACK_PROVIDER", "ollama").lower()
+    _fb_base, _fb_model, _fb_key_env = PROVIDERS.get(LLM_FALLBACK_PROVIDER, PROVIDERS["ollama"])
+    LLM_FALLBACK_BASE_URL = _get("LLM_FALLBACK_BASE_URL") or _fb_base
+    LLM_FALLBACK_MODEL = _get("LLM_FALLBACK_MODEL") or "qwen2.5:7b"
+    LLM_FALLBACK_API_KEY = _get("LLM_FALLBACK_API_KEY") or (_get(_fb_key_env) if _fb_key_env else "") or "ollama"
+    OLLAMA_VISION_MODEL = _get("OLLAMA_VISION_MODEL", "qwen3-vl:8b-instruct")
+
+    # Selective online cloud LLM (used only when local LLM gets stuck)
+    LLM_CLOUD_PROVIDER = _get("LLM_CLOUD_PROVIDER", "gemini").lower()
+    _cl_base, _cl_model, _cl_key_env = PROVIDERS.get(LLM_CLOUD_PROVIDER, PROVIDERS["gemini"])
+    LLM_CLOUD_BASE_URL = _get("LLM_CLOUD_BASE_URL") or _cl_base
+    LLM_CLOUD_MODEL = _get("LLM_CLOUD_MODEL") or _cl_model
+    LLM_CLOUD_API_KEY = _get("LLM_CLOUD_API_KEY") or (_get(_cl_key_env) if _cl_key_env else "") or ""
 
     # Safety
     CONFIRM_MODE = _get("CONFIRM_MODE", "dangerous").lower()  # always | dangerous | never
@@ -62,9 +82,10 @@ class Config:
     WAKE_WORD_ENGINE = _get("WAKE_WORD_ENGINE", "openwakeword").lower()  # porcupine | openwakeword | none
     WAKE_WORD = _get("WAKE_WORD", "jarvis")
     PICOVOICE_ACCESS_KEY = _get("PICOVOICE_ACCESS_KEY")
-    STT_ENGINE = _get("STT_ENGINE", "google").lower()  # google | whisper_local | openai | groq
+    STT_ENGINE = _get("STT_ENGINE", "whisper_local").lower()  # whisper_local | whisper_mlx | google | openai | groq
     STT_LANGUAGE = _get("STT_LANGUAGE", "en-IN")
-    WHISPER_LOCAL_MODEL = _get("WHISPER_LOCAL_MODEL", "base.en")
+    WHISPER_LOCAL_MODEL = _get("WHISPER_LOCAL_MODEL", "small")
+    WHISPER_MLX_MODEL = _get("WHISPER_MLX_MODEL", "mlx-community/whisper-large-v3-turbo")
     TTS_ENGINE = _get("TTS_ENGINE", "edge").lower()  # say | edge | elevenlabs | openai
     TTS_VOICE = _get("TTS_VOICE", "en-GB-RyanNeural")
     TTS_RATE = _int("TTS_RATE", 190)

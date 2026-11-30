@@ -31,3 +31,5 @@ numpy<2.3
 
 # ---- Telegram remote control ----
 python-telegram-bot>=21.0
+pywebview>=5.0          # desktop app window
+faster-whisper>=1.0     # fast offline Whisper STT (int8 on Apple Silicon)
