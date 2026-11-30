@@ -113,7 +113,11 @@ WEB_APP_URLS: dict[str, str] = {
     "wikipedia": "https://www.wikipedia.org",
     "maps": "https://maps.google.com",
     "translate": "https://translate.google.com",
+    "teams": "https://teams.microsoft.com",
+    "microsoft teams": "https://teams.microsoft.com",
 }
+
+_VENDOR_TOKENS = {"microsoft", "apple", "google", "adobe", "app"}
 
 
 _BROWSER_MAP = {
@@ -164,10 +168,30 @@ def _scan_installed_apps() -> dict[str, tuple[str, str]]:
     return apps
 
 
+_GENERIC_BROWSER_ALIASES = {
+    "browser", "web browser", "the browser", "my browser",
+    "default browser", "active browser", "current browser",
+    "internet", "new tab",
+}
+
+
+def _resolve_generic_browser(n: str, apps: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
+    """Resolve generic terms like 'browser' to an actual web browser, never e.g. DB Browser for SQLite."""
+    if n not in _GENERIC_BROWSER_ALIASES:
+        return None
+    for cand in (_active_browser(), _preferred_browser(), "Google Chrome", "Brave Browser", "Safari"):
+        if cand and cand.lower() in apps:
+            return apps[cand.lower()]
+    return None
+
+
 def resolve_app(name: str) -> tuple[str, str] | None:
     """Finds an installed macOS application by name, nickname or fuzzy match. Returns (display_name, path)."""
     n = name.strip().lower()
     apps = _scan_installed_apps()
+    generic = _resolve_generic_browser(n, apps)
+    if generic:
+        return generic
     if n in APP_ALIASES:
         target = APP_ALIASES[n].lower()
         if target in apps:
@@ -176,13 +200,20 @@ def resolve_app(name: str) -> tuple[str, str] | None:
         return apps[n]
     # Check if any app starts with or contains the query
     for k, v in apps.items():
+        if "browser" in n and "db browser" in k and "db" not in n and "sqlite" not in n:
+            continue
         if n == k or n in k or k in n:
             return v
     # Fuzzy match fallback (skip for known web apps so 'youtube' doesn't match unrelated apps)
     if n not in WEB_APP_URLS:
-        matches = difflib.get_close_matches(n, apps.keys(), n=1, cutoff=0.75)
-        if matches:
-            return apps[matches[0]]
+        matches = difflib.get_close_matches(n, apps.keys(), n=3, cutoff=0.85)
+        distinct = [t for t in re.split(r"\W+", n) if t and t not in _VENDOR_TOKENS]
+        for m in matches:
+            m_tokens = [t for t in re.split(r"\W+", m) if t and t not in _VENDOR_TOKENS]
+            if not distinct or any(
+                difflib.SequenceMatcher(None, d, mt).ratio() >= 0.78 for d in distinct for mt in m_tokens
+            ):
+                return apps[m]
     # Spotlight fallback
     try:
         q_str = f"kMDItemContentType == 'com.apple.application-bundle' && (kMDItemDisplayName == '*{name}*'cd || kMDItemFSName == '*{name}*'cd)"

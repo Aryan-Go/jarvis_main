@@ -1,5 +1,6 @@
 """Importing this package registers every tool."""
 from . import (  # noqa: F401
+    browser_dom,
     computer,
     email_tools,
     files,

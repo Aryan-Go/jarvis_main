@@ -11,6 +11,8 @@ from __future__ import annotations
 import io
 import re
 import threading
+import time
+from typing import Callable
 
 import numpy as np
 import speech_recognition as sr
@@ -19,9 +21,9 @@ from ..config import Config
 
 _rec = sr.Recognizer()
 # Fine-tuned for natural speaking pace without cutting off mid-sentence
-_rec.pause_threshold = 1.2           # Wait 1.2s of silence before ending phrase
+_rec.pause_threshold = 1.8           # Tolerate natural mid-sentence pauses before ending phrase
 _rec.phrase_threshold = 0.2          # Start capturing quickly on speech onset
-_rec.non_speaking_duration = 0.35    # Trailing silence buffer
+_rec.non_speaking_duration = 0.55    # Trailing silence buffer
 _rec.energy_threshold = 280          # Base microphone sensitivity
 _rec.dynamic_energy_threshold = True # Adapt to room acoustics
 _rec.dynamic_energy_ratio = 1.5
@@ -97,21 +99,72 @@ def calibrate(duration: float = 0.5) -> None:
         pass
 
 
-def listen(timeout: float = 7, phrase_limit: float = 30) -> str:
-    """Record one utterance and return its transcript ('' on silence)."""
+def listen(
+    timeout: float = 7,
+    phrase_limit: float = 60,
+    on_ready: Callable[[], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    """Record one utterance and return its transcript ('' on silence or cancellation).
+
+    `on_ready` is invoked only after the microphone stream is open and calibrated.
+    """
     global _calibrated
+    if cancel_event and cancel_event.is_set():
+        return ""
     # Prevent dynamic_energy_threshold from drifting so high that normal speech is ignored
     _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
     with sr.Microphone() as src:
+        if cancel_event and cancel_event.is_set():
+            return ""
         if not _calibrated:
             _rec.adjust_for_ambient_noise(src, duration=0.4)
             _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
             _calibrated = True
-        try:
-            audio = _rec.listen(src, timeout=timeout, phrase_time_limit=phrase_limit)
-        except sr.WaitTimeoutError:
+        if cancel_event and cancel_event.is_set():
             return ""
+        if on_ready is not None:
+            try:
+                on_ready()
+            except Exception:
+                pass
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        audio = None
+        while True:
+            if cancel_event and cancel_event.is_set():
+                return ""
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            slice_timeout = min(remaining, 1.5) if cancel_event is not None else remaining
+            try:
+                audio = _rec.listen(src, timeout=slice_timeout, phrase_time_limit=phrase_limit)
+                break
+            except sr.WaitTimeoutError:
+                if cancel_event is None:
+                    return ""
+                continue
+    if audio is None or (cancel_event and cancel_event.is_set()):
+        return ""
     return transcribe(audio)
+
+
+def _transcribe_whisper_local(audio: sr.AudioData, lang_code: str) -> str:
+    global _whisper
+    from faster_whisper import WhisperModel
+    samples = _audio_to_float32(audio)
+    if float(np.sqrt(np.mean(samples ** 2))) < 0.004:
+        return ""
+    if _whisper is None:
+        _whisper = WhisperModel(Config.WHISPER_LOCAL_MODEL, device="cpu", compute_type="int8")
+    segs, _ = _whisper.transcribe(
+        samples,
+        language=lang_code,
+        vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=f"{Config.ASSISTANT_NAME}, {Config.USER_NAME}, Spotify, YouTube, WhatsApp, Chrome, Brave, VS Code, Terminal, Reminders, Calendar.",
+    )
+    return _clean_transcript(" ".join(s.text for s in segs))
 
 
 def transcribe(audio: sr.AudioData) -> str:
@@ -135,31 +188,32 @@ def transcribe(audio: sr.AudioData) -> str:
             return _clean_transcript(res.get("text", ""))
 
         if eng == "whisper_local":
-            global _whisper
-            from faster_whisper import WhisperModel
+            return _transcribe_whisper_local(audio, lang_code)
+
+        if eng in ("openai", "groq"):
             samples = _audio_to_float32(audio)
             if float(np.sqrt(np.mean(samples ** 2))) < 0.004:
                 return ""
-            if _whisper is None:
-                _whisper = WhisperModel(Config.WHISPER_LOCAL_MODEL, device="cpu", compute_type="int8")
-            segs, _ = _whisper.transcribe(
-                samples,
-                language=lang_code,
-                vad_filter=True,
-                condition_on_previous_text=False,
-                initial_prompt=f"{Config.ASSISTANT_NAME}, {Config.USER_NAME}, Spotify, YouTube, WhatsApp, Chrome, Brave, VS Code, Terminal, Reminders, Calendar.",
-            )
-            return _clean_transcript(" ".join(s.text for s in segs))
-
-        if eng in ("openai", "groq"):
             from openai import OpenAI
             if eng == "groq":
-                cli, model = OpenAI(api_key=Config.GROQ_API_KEY, base_url="https://api.groq.com/openai/v1"), "whisper-large-v3-turbo"
-            else:
-                cli, model = OpenAI(api_key=Config.OPENAI_API_KEY), "whisper-1"
+                try:
+                    cli = OpenAI(api_key=Config.GROQ_API_KEY, base_url="https://api.groq.com/openai/v1")
+                    f = io.BytesIO(audio.get_wav_data())
+                    f.name = "speech.wav"
+                    return _clean_transcript(
+                        cli.audio.transcriptions.create(
+                            model="whisper-large-v3-turbo",
+                            file=f,
+                            language=lang_code,
+                        ).text
+                    )
+                except Exception as ge:
+                    print(f"[stt] groq failed ({ge}); falling back to whisper_local")
+                    return _transcribe_whisper_local(audio, lang_code)
+            cli = OpenAI(api_key=Config.OPENAI_API_KEY)
             f = io.BytesIO(audio.get_wav_data())
             f.name = "speech.wav"
-            return _clean_transcript(cli.audio.transcriptions.create(model=model, file=f, language=lang_code).text)
+            return _clean_transcript(cli.audio.transcriptions.create(model="whisper-1", file=f, language=lang_code).text)
 
         # Primary Google STT engine with fallback
         lang = Config.STT_LANGUAGE or "en-IN"

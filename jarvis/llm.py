@@ -14,8 +14,11 @@ from .config import Config
 _client: OpenAI | None = None
 _fallback_client: OpenAI | None = None
 _cloud_client: OpenAI | None = None
+_qa_client: OpenAI | None = None
 _primary_cooldown_until: float = 0.0
 _cloud_cooldown_until: float = 0.0
+_qa_cooldown_until: float = 0.0
+_unhealthy_until: dict[str, float] = {}
 _usage: dict[str, int] = {"local": 0, "local_vision": 0, "cloud": 0, "cloud_failed": 0}
 
 
@@ -42,6 +45,20 @@ def _is_rate_limit(err: Exception) -> bool:
     return "429" in low or "resource_exhausted" in low or "rate" in low
 
 
+def _is_quota_or_size_err(err: Exception) -> bool:
+    low = str(err).lower()
+    return _is_rate_limit(err) or "413" in low or "request too large" in low
+
+
+def _mark_unhealthy(model: str, seconds: float = 600.0) -> None:
+    if model:
+        _unhealthy_until[model] = time.monotonic() + seconds
+
+
+def _is_model_healthy(model: str) -> bool:
+    return bool(model) and time.monotonic() >= _unhealthy_until.get(model, 0.0)
+
+
 def _primary_on_cooldown() -> bool:
     return Config.LLM_PROVIDER != "ollama" and time.monotonic() < _primary_cooldown_until
 
@@ -56,6 +73,37 @@ def _note_cloud_error(err: Exception) -> None:
     global _cloud_cooldown_until
     if _is_rate_limit(err):
         _cloud_cooldown_until = time.monotonic() + 60.0
+
+
+def _note_qa_error(err: Exception) -> None:
+    global _qa_cooldown_until
+    if _is_rate_limit(err):
+        _qa_cooldown_until = time.monotonic() + 60.0
+
+
+def qa_ready() -> bool:
+    """Return True if the dedicated Q&A LLM is configured and not rate-limited."""
+    qp = Config.QA_LLM_PROVIDER
+    if not qp or qp in ("none", "ollama"):
+        return False
+    if time.monotonic() < _qa_cooldown_until:
+        return False
+    return bool(Config.QA_LLM_API_KEY and Config.QA_LLM_API_KEY != "ollama")
+
+
+def qa_client() -> OpenAI | None:
+    """Return an OpenAI-compatible client for the dedicated Q&A LLM, or None."""
+    global _qa_client
+    if not qa_ready():
+        return None
+    if _qa_client is None:
+        _qa_client = OpenAI(
+            api_key=Config.QA_LLM_API_KEY,
+            base_url=Config.QA_LLM_BASE_URL,
+            timeout=15,
+            max_retries=0,
+        )
+    return _qa_client
 
 
 def cloud_ready() -> bool:
@@ -77,7 +125,8 @@ def cloud_client() -> OpenAI | None:
         _cloud_client = OpenAI(
             api_key=Config.LLM_CLOUD_API_KEY,
             base_url=Config.LLM_CLOUD_BASE_URL,
-            timeout=25,
+            timeout=15,
+            max_retries=0,
         )
     return _cloud_client
 
@@ -107,8 +156,13 @@ def client() -> OpenAI:
                 f"Please set your key in .env (e.g. GEMINI_API_KEY=... or OPENAI_API_KEY=...) "
                 f"or set LLM_PROVIDER=ollama for local offline use."
             )
-        timeout = 40 if Config.LLM_PROVIDER == "ollama" else 25
-        _client = OpenAI(api_key=Config.LLM_API_KEY, base_url=Config.LLM_BASE_URL, timeout=timeout)
+        timeout = 30 if Config.LLM_PROVIDER == "ollama" else 15
+        _client = OpenAI(
+            api_key=Config.LLM_API_KEY,
+            base_url=Config.LLM_BASE_URL,
+            timeout=timeout,
+            max_retries=0,
+        )
     return _client
 
 
@@ -121,11 +175,12 @@ def fallback_client() -> OpenAI | None:
     if fb != "ollama" and (not Config.LLM_FALLBACK_API_KEY or Config.LLM_FALLBACK_API_KEY == "ollama"):
         return None
     if _fallback_client is None:
-        timeout = 40 if fb == "ollama" else 25
+        timeout = 30 if fb == "ollama" else 15
         _fallback_client = OpenAI(
             api_key=Config.LLM_FALLBACK_API_KEY,
             base_url=Config.LLM_FALLBACK_BASE_URL,
             timeout=timeout,
+            max_retries=0,
         )
     return _fallback_client
 
@@ -137,12 +192,44 @@ def _call_chat(cli: OpenAI, provider: str, model: str, messages: list[dict], too
         kwargs["tool_choice"] = "auto"
     if provider == "ollama":
         kwargs["extra_body"] = {"options": {"num_ctx": Config.OLLAMA_NUM_CTX}}
+    t0 = time.monotonic()
     msg = cli.chat.completions.create(**kwargs).choices[0].message
     _record_usage(provider)
+    print(f"[llm] {provider}/{model} ok {time.monotonic() - t0:.1f}s", file=sys.stderr)
     return msg
 
 
-def chat(messages: list[dict], tools: list[dict] | None = None, model: str | None = None, prefer_cloud: bool = False):
+def chat(
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    model: str | None = None,
+    prefer_cloud: bool = False,
+    use_qa: bool = False,
+):
+    if use_qa and qa_ready():
+        q_cli = qa_client()
+        if q_cli is not None:
+            fb_qa = Config.QA_LLM_FALLBACK_MODEL
+            first_qa = Config.QA_LLM_MODEL if _is_model_healthy(Config.QA_LLM_MODEL) else (fb_qa or Config.QA_LLM_MODEL)
+            try:
+                return _call_chat(q_cli, Config.QA_LLM_PROVIDER, first_qa, messages, tools)
+            except Exception as e:
+                if not _is_rate_limit(e) and first_qa == Config.QA_LLM_MODEL and fb_qa and fb_qa != Config.QA_LLM_MODEL:
+                    _mark_unhealthy(Config.QA_LLM_MODEL, 600.0)
+                    try:
+                        print(
+                            f"[llm] Q&A model '{Config.QA_LLM_MODEL}' unhealthy ({e}); switching to '{fb_qa}'.",
+                            file=sys.stderr,
+                        )
+                        return _call_chat(q_cli, Config.QA_LLM_PROVIDER, fb_qa, messages, tools)
+                    except Exception as e2:
+                        e = e2
+                _note_qa_error(e)
+                print(
+                    f"[llm] Q&A '{Config.QA_LLM_PROVIDER}' failed ({e}); falling back to '{Config.LLM_PROVIDER}'.",
+                    file=sys.stderr,
+                )
+
     if prefer_cloud:
         cl_cli = cloud_client()
         if cl_cli is not None:
@@ -154,9 +241,32 @@ def chat(messages: list[dict], tools: list[dict] | None = None, model: str | Non
                 print(f"[llm] Selective cloud '{Config.LLM_CLOUD_PROVIDER}' failed ({e}); returning to '{Config.LLM_PROVIDER}'.", file=sys.stderr)
 
     if primary_ready():
+        pri_cli = client()
+        pri_model = model or Config.LLM_MODEL
+        sec_groq = Config.GROQ_SECONDARY_MODEL if Config.LLM_PROVIDER == "groq" else ""
+        chosen_model = pri_model if _is_model_healthy(pri_model) else (sec_groq if sec_groq and _is_model_healthy(sec_groq) else pri_model)
         try:
-            return _call_chat(client(), Config.LLM_PROVIDER, model or Config.LLM_MODEL, messages, tools)
+            return _call_chat(pri_cli, Config.LLM_PROVIDER, chosen_model, messages, tools)
         except Exception as e:
+            if _is_rate_limit(e):
+                _mark_unhealthy(chosen_model, 45.0)
+            if (
+                Config.LLM_PROVIDER == "groq"
+                and _is_quota_or_size_err(e)
+                and sec_groq
+                and chosen_model != sec_groq
+                and _is_model_healthy(sec_groq)
+            ):
+                try:
+                    print(
+                        f"[llm] Groq '{chosen_model}' hit quota/size ({e}); failing over immediately to '{sec_groq}'.",
+                        file=sys.stderr,
+                    )
+                    return _call_chat(pri_cli, Config.LLM_PROVIDER, sec_groq, messages, tools)
+                except Exception as e2:
+                    if _is_rate_limit(e2):
+                        _mark_unhealthy(sec_groq, 45.0)
+                    e = e2
             _note_primary_error(e)
             fb_cli = fallback_client()
             if fb_cli is None:
@@ -252,9 +362,21 @@ def _call_json(cli: OpenAI, provider: str, model: str, messages: list[dict], is_
     if provider == "ollama":
         kwargs["extra_body"] = {"format": "json", "options": {"num_ctx": Config.OLLAMA_NUM_CTX, "num_predict": 256}}
     else:
-        kwargs["response_format"] = {"type": "json_object"}
-    raw = cli.chat.completions.create(**kwargs).choices[0].message.content or ""
+        if "gpt-oss" not in (model or "").lower():
+            kwargs["response_format"] = {"type": "json_object"}
+        kwargs["max_tokens"] = 300
+    t0 = time.monotonic()
+    try:
+        raw = cli.chat.completions.create(**kwargs).choices[0].message.content or ""
+    except Exception as e:
+        low = str(e).lower()
+        if "response_format" in kwargs and ("validate json" in low or "generate json" in low):
+            kwargs.pop("response_format", None)
+            raw = cli.chat.completions.create(**kwargs).choices[0].message.content or ""
+        else:
+            raise
     _record_usage(provider, is_vision=is_vision)
+    print(f"[llm] {provider}/{model} json ok {time.monotonic() - t0:.1f}s", file=sys.stderr)
     return _parse_json_dict(raw)
 
 
@@ -279,16 +401,41 @@ def chat_json(messages: list[dict], model: str | None = None, prefer_cloud: bool
             return res
 
     if primary_ready():
+        pri_cli = client()
+        pri_model = model or Config.LLM_MODEL
+        sec_groq = Config.GROQ_SECONDARY_MODEL if Config.LLM_PROVIDER == "groq" else ""
+        chosen_model = pri_model if _is_model_healthy(pri_model) else (sec_groq if sec_groq and _is_model_healthy(sec_groq) else pri_model)
         try:
-            res = _call_json(client(), Config.LLM_PROVIDER, model or Config.LLM_MODEL, messages)
+            res = _call_json(pri_cli, Config.LLM_PROVIDER, chosen_model, messages)
             if res is not None:
                 return res
             print(f"[llm] JSON '{Config.LLM_PROVIDER}' returned empty/invalid JSON; escalating.", file=sys.stderr)
         except Exception as e:
+            if _is_rate_limit(e):
+                _mark_unhealthy(chosen_model, 45.0)
+            if (
+                Config.LLM_PROVIDER == "groq"
+                and _is_quota_or_size_err(e)
+                and sec_groq
+                and chosen_model != sec_groq
+                and _is_model_healthy(sec_groq)
+            ):
+                try:
+                    print(
+                        f"[llm] Groq JSON '{chosen_model}' hit quota/size ({e}); trying '{sec_groq}'.",
+                        file=sys.stderr,
+                    )
+                    res2 = _call_json(pri_cli, Config.LLM_PROVIDER, sec_groq, messages)
+                    if res2 is not None:
+                        return res2
+                except Exception as e2:
+                    if _is_rate_limit(e2):
+                        _mark_unhealthy(sec_groq, 45.0)
+                    e = e2
             _note_primary_error(e)
             print(f"[llm] JSON '{Config.LLM_PROVIDER}' failed ({e}); escalating.", file=sys.stderr)
 
-    if not prefer_cloud:
+    if not prefer_cloud and Config.LLM_CLOUD_PROVIDER != Config.LLM_PROVIDER:
         res = _try_cloud_json(messages)
         if res is not None:
             return res
@@ -337,7 +484,7 @@ def chat_vision_json(
             _note_primary_error(e)
             print(f"[llm] Vision JSON '{Config.LLM_PROVIDER}' failed ({e}); escalating.", file=sys.stderr)
 
-    if not prefer_cloud:
+    if not prefer_cloud and Config.LLM_CLOUD_PROVIDER != Config.LLM_PROVIDER:
         res = _try_cloud_json(messages, is_vision=True)
         if res is not None:
             return res

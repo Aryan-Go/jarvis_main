@@ -78,58 +78,75 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
     controller.set_speaking("🔊 Jarvis online...")
     tts.speak(f"{Config.ASSISTANT_NAME} online. Ready for your order, {Config.USER_NAME}.")
 
+    def _on_mic_ready() -> None:
+        if not controller.is_paused() and not controller.is_stopped():
+            controller.set_listening("🎙️ Mic live — Speak now")
+            _chime("Tink")
+
+    def _listen_once(timeout: float = 8) -> str:
+        if controller.is_paused() or controller.is_stopped():
+            return ""
+        if controller.state != VoiceController.STATE_LISTENING:
+            controller.set_opening_mic("⏳ Opening mic...")
+        return stt.listen(
+            timeout=timeout,
+            on_ready=_on_mic_ready,
+            cancel_event=controller.get_mic_cancel_event(),
+        )
+
     is_first_order = True
 
     while not controller.is_stopped():
         try:
-            # 1. If currently paused, wait here until the user clicks the Mac notch button
+            # 1. If currently paused, wait here until the user clicks the mic toggle
             if controller.is_paused():
                 stopped = controller.wait_if_paused()
                 if stopped:
                     break
-                # Resumed via notch click!
-                controller.set_listening("🎙️ Listening...")
-                _chime("Tink")
-                console.print("[green]🎙️ Resumed — Listening for your order...[/]")
-                text = stt.listen(timeout=8)
+                # Resumed via button click!
+                controller.check_immediate_listen()
+                controller.set_opening_mic("⏳ Opening mic...")
+                console.print("[green]🎙️ Resumed — Opening mic...[/]")
+                text = _listen_once(timeout=8)
 
             elif is_first_order or controller.check_immediate_listen():
                 # 2. Immediately ready upon file startup or "Listen Now" click
                 is_first_order = False
-                controller.set_listening("🎙️ Listening for order...")
-                _chime("Tink")
-                console.print("[bold green]🎙️ Jarvis is listening — Speak your order now...[/]")
-                text = stt.listen(timeout=8)
+                controller.set_opening_mic("⏳ Opening mic...")
+                console.print("[bold green]🎙️ Jarvis opening mic — Wait for chime...[/]")
+                text = _listen_once(timeout=8)
 
             else:
                 # 3. Idle / standby waiting
                 if Config.WAKE_WORD_ENGINE in ("openwakeword", "porcupine"):
-                    controller.set_listening(f"🎙️ Say 'Hey {Config.ASSISTANT_NAME}' or click notch")
+                    controller.set_listening(f"🎙️ Say 'Hey {Config.ASSISTANT_NAME}' or click mic")
                     woke = wait_for_wake_word(stop_event=controller.get_wake_interrupt_event())
                     if not woke:
                         # Interrupted by button click, pause, or quit
                         continue
-                    _chime("Tink")
-                    controller.set_listening("🎙️ Listening...")
-                    console.print("[green]🎙️ Wake word detected — Listening...[/]")
-                    text = stt.listen(timeout=7)
+                    controller.set_opening_mic("⏳ Opening mic...")
+                    console.print("[green]🎙️ Wake word detected — Opening mic...[/]")
+                    text = _listen_once(timeout=7)
                 else:
                     # Button-triggered or push mode
-                    controller.set_listening("🎙️ Click notch to speak...")
+                    controller.set_listening("🎙️ Click mic to speak...")
                     controller.get_wake_interrupt_event().wait(timeout=1.0)
                     if controller.check_immediate_listen():
-                        _chime("Tink")
-                        controller.set_listening("🎙️ Listening...")
-                        text = stt.listen(timeout=7)
+                        controller.set_opening_mic("⏳ Opening mic...")
+                        text = _listen_once(timeout=7)
                     else:
                         continue
 
             # 4. Handle captured voice command & continuous listening loop
             while not controller.is_paused() and not controller.is_stopped():
                 if not text:
-                    controller.set_listening("🎙️ Listening...")
-                    text = stt.listen(timeout=8)
+                    if controller.is_paused() or controller.is_stopped():
+                        break
+                    text = _listen_once(timeout=8)
                     continue
+
+                if controller.is_paused() or controller.is_stopped():
+                    break
 
                 console.print(f"[bold green]You:[/] {text}")
                 controller.emit_message("user", text)
@@ -144,7 +161,7 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                 # Check for sleep / pause / goodbye commands (stays running permanently in background)
                 if SLEEP_WORDS.search(text) or PAUSE_WORDS.search(text):
                     controller.set_speaking("🔊 Standing by...")
-                    tts.speak(f"Standing by. Just say 'Hey {Config.ASSISTANT_NAME}' or click the notch when you need me, {Config.USER_NAME}.")
+                    tts.speak(f"Standing by. Just say 'Hey {Config.ASSISTANT_NAME}' or click the mic when you need me, {Config.USER_NAME}.")
                     controller.pause()
                     break
 
@@ -155,29 +172,38 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
 
                 # Execute order with Agent
                 controller.set_thinking("🧠 Thinking...")
+                cancelled = False
+                last_ran_tools = False
+                last_failed = False
                 with console.status("[cyan]Executing your order...", spinner="dots"):
                     try:
                         with controller.agent_lock:
                             answer = agent.run(text)
+                            cancelled = agent.last_cancelled
+                            last_ran_tools = agent.last_ran_tools
+                            last_failed = agent.last_failed
                     except Exception as e:
                         answer = f"Sorry, something went wrong: {e}"
 
-                if agent.is_cancelled():
-                    agent.clear_cancel()
-                    controller.set_listening("🎙️ Listening...")
-                    text = stt.listen(timeout=8)
+                if cancelled:
+                    if controller.is_paused() or controller.is_stopped():
+                        break
+                    text = _listen_once(timeout=8)
                     continue
 
                 console.print(f"[bold cyan]{Config.ASSISTANT_NAME}:[/] {answer}")
                 controller.emit_message("assistant", answer)
-                if not agent.last_ran_tools or agent.last_failed:
+                if not last_ran_tools or last_failed:
                     controller.set_speaking("🔊 Speaking...")
                     tts.speak(answer)
-                    _chime("Pop")
+                    if not controller.is_paused() and not controller.is_stopped():
+                        _chime("Pop")
+
+                if controller.is_paused() or controller.is_stopped():
+                    break
 
                 # Stay in continuous listening mode so user can give follow-up commands anytime
-                controller.set_listening("🎙️ Listening...")
-                text = stt.listen(timeout=8)
+                text = _listen_once(timeout=8)
 
             if not controller.is_paused() and not controller.is_stopped():
                 _chime("Bottle")

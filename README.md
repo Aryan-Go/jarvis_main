@@ -1,156 +1,161 @@
-# 🤖 Jarvis — Personal AI Assistant with Full Control of your Mac
+<div align="center">
+  <img src="assets/app_icon.png" alt="Jarvis App Icon" width="128" height="128" />
+  <h1>Jarvis — Personal macOS AI Assistant</h1>
+  <p>
+    An agentic, voice-enabled macOS AI assistant inspired by J.A.R.V.I.S. It <b>actually executes tasks</b> on your Mac:
+    DOM-first browser automation, live desktop control, multi-session chat &amp; persistent memory, email summaries,
+    WhatsApp / iMessage, Reminders, Calendar, Spotify, and Telegram remote control.
+  </p>
+</div>
 
-An agentic, voice-enabled AI assistant inspired by J.A.R.V.I.S. It **actually does things** on your Mac:
-searches files, reads & summarises your mail, sends WhatsApp / iMessages, creates reminders & calendar
-events, opens apps and operates them (sees the screen, clicks, types), browses the web, plays music,
-answers questions, remembers things about you — by text, by voice ("Hey Jarvis"), or from your phone via Telegram.
+<p align="center">
+  <img src="assets/app_chat.png" alt="Jarvis Desktop App — Multi-Chat History & 4 Controls" width="900" />
+</p>
 
 ---
 
-## 1. How Jarvis assistants are built (research summary)
+## Live Demos (GIFs & End-to-End Video)
 
-I studied popular open-source projects (Open Interpreter "OS mode", OpenJarvis, ethanplusai/jarvis,
-udaydomadiya08's macOS Jarvis, kishanrajput23's Jarvis, the many "Build Jarvis in Python" YouTube
-tutorials) and Anthropic/OpenAI "computer-use" agents. They all share this architecture:
+### 1. Desktop App: Latency-Accurate Mic, Real Stop, Mute & Send
+The redesigned native macOS Desktop App ([`desktop_app.py`](jarvis/interfaces/desktop_app.py), [`index.html`](jarvis/interfaces/web/index.html)) includes:
+- **Mic Toggle (`Mic Off` → `Opening…` → `Mic Live`)**: Stays amber (`Opening…`) until the microphone stream is open, calibrated, and actually recording — never cutting off your first words.
+- **Stop (`⏹ Stop`)**: Cooperatively cancels active LLM reasoning, `ui_automate` / `exec_actions` loops, and TTS playback immediately.
+- **Mute (`🔇 Mute`)**: Silences active or pending speech output on the spot without stopping listening.
+- **Send (`↑ Send`)**: Dedicated message button that never morphs into Stop.
+
+<p align="center">
+  <img src="assets/demo_voice_chat.gif" alt="Jarvis Voice & Desktop Controls Demo" width="860" />
+</p>
+
+### 2. DOM-First Browser Automation (Zero Screenshots / OCR)
+When a supported browser (**Brave Browser**, **Google Chrome**, **Safari**, **Arc**, **Microsoft Edge**) is active, [`browser_dom.py`](jarvis/tools/browser_dom.py) queries the live page DOM directly via AppleScript JavaScript and maps interactive elements to exact macOS screen `(x, y)` coordinates — skipping `screencapture`, Vision OCR, and vision LLM calls.
+
+<p align="center">
+  <img src="assets/demo_browser_dom.gif" alt="Jarvis DOM-First Browser Automation Demo" width="860" />
+</p>
+
+> **One-time browser setting for DOM mode:**
+> - **Brave / Chrome / Arc / Edge**: `View → Developer → Allow JavaScript from Apple Events`
+> - **Safari**: `Develop → Allow JavaScript from Apple Events`
+> *(If disabled, Jarvis automatically falls back to Accessibility + Apple Vision OCR.)*
+
+### 3. Multi-Chat Sessions & Persistent Long-Term Memory
+Switch between past conversations with full session context reloaded into [`Agent`](jarvis/agent.py), or inspect, add, and delete remembered facts directly in the **Memory** sidebar tab ([`memory.py`](jarvis/memory.py)).
+
+<p align="center">
+  <img src="assets/app_memory.png" alt="Jarvis Memory & Preferences Tab" width="860" />
+</p>
+
+### 4. End-to-End Video Walkthrough
+
+<video src="assets/jarvis_end_to_end_demo.mp4" controls width="860"></video>
+
+> Can't preview inline? Download or open the full H.264 walkthrough directly: **[`assets/jarvis_end_to_end_demo.mp4`](assets/jarvis_end_to_end_demo.mp4)**
+
+---
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    W["Wake word<br/>(openWakeWord / Porcupine)"] --> S["Speech-to-Text<br/>(Google / Whisper / Groq)"]
-    T["Text chat / Telegram"] --> A
-    S --> A["Agent loop<br/>LLM + tool calling"]
-    A <--> M["Long-term memory<br/>(SQLite)"]
+    W["Wake word<br/>(openWakeWord / Porcupine)"] --> S["Speech-to-Text<br/>(MLX Whisper / faster-whisper / Groq)"]
+    UI["Desktop App (pywebview)<br/>4 Controls · Multi-Chat · Memory UI"] --> A
+    T["CLI / Telegram"] --> A
+    S --> A["Agent Loop (agent.py)<br/>Cancelable LLM + Tool Calling"]
+    A <--> M["SQLite Memory (memory.py)<br/>Sessions + History + Facts"]
     A <--> TL["Tools"]
-    TL --> SYS["macOS: AppleScript,<br/>shell, apps"]
-    TL --> CU["Computer use:<br/>screenshot + vision + OCR,<br/>mouse & keyboard"]
-    TL --> INT["Email, WhatsApp, iMessage,<br/>Reminders, Calendar, Notes,<br/>Web, Spotify, YouTube"]
-    A --> V["Text-to-Speech<br/>(Edge / ElevenLabs / say)"]
+    TL --> DOM["Browser DOM Extractor<br/>(Brave / Chrome / Safari / Arc / Edge)"]
+    TL --> CU["Native UI Controller<br/>(JXA AX + Apple Vision OCR + Mouse/Keys)"]
+    TL --> SYS["macOS Apps, Files, Email,<br/>WhatsApp, Calendar, Spotify"]
+    A --> V["Text-to-Speech (tts.py)<br/>(Edge / ElevenLabs / OpenAI / say)"]
 ```
-
-| Quality seen in the best projects | How it's implemented here |
-|---|---|
-| **LLM brain with function/tool calling** (not hard-coded `if "open" in query`) | [`agent.py`](jarvis/agent.py) — loops LLM ⇄ tools until the task is done (up to 25 steps) |
-| **Any model: cloud or local** | One OpenAI-compatible client → Gemini, GPT, Claude, Groq, OpenRouter, DeepSeek, **Ollama (offline)** |
-| **Wake word "Hey Jarvis"** | openWakeWord (free, built-in `hey_jarvis` model) or Picovoice Porcupine |
-| **Continuous conversation** | After answering, it keeps listening for follow-ups (no wake word needed) |
-| **Natural voice** | Edge neural voices (free, British "Ryan" voice), ElevenLabs, OpenAI or macOS `say` |
-| **Computer use (see & click like a human)** | Screenshot → vision model; **Apple Vision OCR** gives exact text coordinates → `click_text("Send")` |
-| **Native macOS automation** | AppleScript for Reminders, Calendar, Notes, Contacts, Messages, Spotify, Finder, System Events |
-| **Long-term memory** | SQLite facts injected into every prompt + searchable conversation history |
-| **Email summaries** | IMAP/SMTP (Gmail App Password) — read, search, summarise, send |
-| **WhatsApp** | WhatsApp Desktop deep-link `whatsapp://send` + auto-press Enter; name→number via Contacts |
-| **Remote control** | Telegram bot (text + voice notes + `/screenshot`), locked to your user ID |
-| **Safety guardrails** | Confirmation before dangerous actions (shell, sending, deleting); prompt-injection warning for emails/web |
-| **Briefing** | `/brief` → weather + today's calendar + reminders + unread mail summary |
 
 ---
 
-## 2. Setup (≈5 minutes)
+## Setup (≈5 minutes)
 
 ```bash
 cd ai_assiss
 ./setup.sh                 # installs portaudio/ffmpeg, venv, requirements, creates .env
 ```
 
-1. **Open `.env`** and set at least `LLM_PROVIDER` + its key. Easiest free option: `LLM_PROVIDER=gemini` with a key from
-   <https://aistudio.google.com/apikey>. Fully offline: `LLM_PROVIDER=ollama` and `ollama pull qwen2.5:7b`.
-2. **Grant permissions** to the app you run Jarvis from (Terminal / iTerm / VS Code) in
-   **System Settings → Privacy & Security**:
-   - **Accessibility** – keyboard/mouse control, WhatsApp send
-   - **Screen Recording** – look at / read the screen
-   - **Microphone** – voice mode
-   - **Automation** – click *OK* when macOS asks to let it control Reminders, Calendar, Notes, Contacts, Messages, Spotify…
-   - **Full Disk Access** *(optional)* – file search everywhere
-3. **Email** *(optional)*: Gmail → enable 2-Step Verification → create an App Password at
-   <https://myaccount.google.com/apppasswords> → put it in `EMAIL_APP_PASSWORD`.
-4. **WhatsApp**: install & log in to WhatsApp Desktop. Add nicknames to `contacts.json` (or Jarvis uses macOS Contacts).
+1. **Configure `.env`**: Set `LLM_PROVIDER` and its API key (e.g., `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`, or offline `LLM_PROVIDER=ollama` with `ollama pull qwen2.5:7b`).
+2. **Grant macOS permissions** in **System Settings → Privacy & Security**:
+   - **Accessibility** – clicking, typing, keyboard shortcuts
+   - **Screen Recording** – fallback screen inspection / OCR
+   - **Microphone** – voice commands
+   - **Automation** – allow controlling Brave/Chrome/Safari, Reminders, Calendar, Notes, Spotify, System Events
+3. **Install Native `Jarvis.app` (with custom Dock icon & Login Item auto-start)**:
+   ```bash
+   ./install_app.sh
+   ```
 
-## 3. Run
+---
+
+## Run Modes
 
 ```bash
 source .venv/bin/activate
-python main.py                       # 🎙 Speaking voice assistant + Mac notch button (default)
-python main.py --cli                 # 💬 Terminal text chat mode (optional)
-python main.py --telegram            # 📱 Control your Mac from your phone
+python main.py                       # 🎙 Desktop App window + Voice Mode (default)
+python main.py --notch               # 💊 Floating Mac Notch pill UI
+python main.py --cli                 # 💬 Terminal text chat mode
+python main.py --telegram            # 📱 Control your Mac remotely via Telegram
 python main.py "summarise my unread emails"   # One-shot command
 ```
 
-### 🎙️ Speaking Voice Mode & Mac Notch Button
-- **Instant voice interaction**: Running `python main.py` immediately greets you and listens for your voice order—no typing needed!
-- **Mac Notch Button**: A dynamic pill attached right under your Mac's screen notch (and in your Menu Bar) shows live status:
-  - 🟢 `🎙️ Listening...` — Mic active and taking your order
-  - 🟠 `⏸️ Paused (Click to Start)` — Paused, mic closed
-  - 🟣 `🧠 Thinking...` — Agent is executing your order
-  - 🔵 `🔊 Speaking...` — Jarvis is replying
-- **One-click control**: Click the notch button anytime to pause or resume Jarvis according to your needs.
-- **Voice control**: Say *"Jarvis, pause"* or *"stop listening"* to pause hands-free, or *"goodbye"* to exit.
+### Example Commands
+- *"Open YouTube, search power elec and show results, then open a new tab and search best decision AI models"*
+- *"Open Spotify, search EDM and play the first result"*
+- *"Find the PDF about my internship offer on my laptop and summarise it"*
+- *"Summarise my unread emails and tell me which ones need a reply"*
+- *"Remind me to call mom tomorrow at 9 am"* · *"Set a timer for 15 minutes"*
+- *"WhatsApp Rahul that I'll be 10 minutes late"*
+- *"Remember that my preferred browser is Brave Browser"*
 
-### 🎙️ Permanent Background Voice Service & Native Mac Notch
-- **Runs Permanently**: Jarvis stays running in the background. Saying *"goodbye"* or *"go to sleep"* puts Jarvis to sleep rather than killing the process.
-- **Undisturbed Speech**: When in Standby (sleep), Jarvis does **not** transcribe or hinder anything you say or speak. It quietly leaves your conversations completely private.
-- **Wake on Demand**: Just say *"Jarvis"* (or *"Hey Jarvis"*) or click the Mac notch. Jarvis wakes up instantly, chimes, and takes your order.
-- **Native Mac Notch Dynamic Island**:
-  - Pure `#000000` pitch-black design matching your physical MacBook notch bezel with smooth rounded bottom corners.
-  - In Standby: Flush with the hardware notch, completely minimal and unobtrusive.
-  - In Active: Seamlessly expands downwards with glowing status indicator (Listening / Thinking / Speaking).
-- **One-Click Control**: Click the Mac notch (or Menu Bar icon) anytime to toggle between Active and Standby. Right-click to stop speech or quit.
+---
 
-Chat commands: `/brief`, `/tools`, `/reset`, `/voice`, `/exit`.
-
-### Things you can say
-- "Find the PDF about my internship offer on my laptop and summarise it"
-- "Summarise my unread emails and tell me which ones need a reply"
-- "Remind me to call mom tomorrow at 9 am" · "Set a timer for 15 minutes"
-- "WhatsApp Rahul that I'll be 10 minutes late"
-- "Open Spotify and play lo-fi beats" · "Play Arijit Singh on YouTube"
-- "What's on my calendar this week?" · "Schedule a meeting with the team Friday 4pm"
-- "Open Safari, go to amazon.in and search for noise cancelling headphones"
-- "What's on my screen?" · "Read me the latest messages in my WhatsApp chat with Mom"
-- "Turn the volume to 30, enable dark mode, and tell me my battery level"
-- "Remember that my sister's birthday is 14 March"
-- "Create a folder Projects/Jarvis on Desktop and write a todo.md in it"
-
-## 4. Project structure
+## Project Structure
 
 ```
-main.py                     entry point (chat / --voice / --telegram / one-shot)
+main.py                        entry point (desktop app / --notch / --cli / --telegram / one-shot)
+install_app.sh                 builds Jarvis.app bundle with custom assets/AppIcon.icns
+assets/                        app_icon.png, AppIcon.icns, screenshots, GIFs, end-to-end demo MP4
 jarvis/
-  config.py                 reads .env
-  llm.py                    OpenAI-compatible client (+ vision)
-  agent.py                  agent loop, confirmations, history
-  prompts.py                Jarvis persona + rules + memory injection
-  memory.py                 SQLite long-term memory
+  config.py                    reads .env settings
+  llm.py                       OpenAI-compatible client (+ vision + cloud escalation)
+  agent.py                     cancelable agent loop, multi-session context, tool guards
+  prompts.py                   Jarvis persona, browser continuity rules, memory injection
+  memory.py                    SQLite persistent facts + multi-chat sessions & history
   tools/
-    registry.py             @tool decorator → JSON schema for the LLM
-    system.py               apps, shell, AppleScript, volume, battery, clipboard, power, dark mode, Wi-Fi
-    files.py                Spotlight search, read PDF/DOCX/txt, write, move, copy, trash, open
-    web.py                  web search, read webpage, open browser, YouTube, weather, news
-    email_tools.py          IMAP/SMTP: list, search, read, send, mark read
-    productivity.py         Reminders, timers, Calendar, Notes
-    messaging.py            WhatsApp Desktop, iMessage, contacts lookup
-    computer.py             screenshot+vision, OCR, click_text, click, type, hotkeys, scroll, menus
-    media.py                Spotify / Apple Music
-    memory_tools.py         remember / recall / forget
-  voice/  stt.py tts.py wakeword.py
-  interfaces/  cli.py voice.py telegram_bot.py
+    registry.py                @tool decorator → JSON schema
+    browser_dom.py             DOM-first browser inspection with exact screen (x, y) coords
+    ui_controller.py           cancelable ui_automate, DOM-first inspect_ui, JXA AX + OCR fallback
+    system.py                  smart app/browser resolution, shell, AppleScript, volume, battery
+    files.py                   Spotlight search, read PDF/DOCX/txt, write, move, copy, trash
+    web.py                     web search, read webpage, open_in_browser, YouTube, weather, news
+    email_tools.py             IMAP/SMTP email tools
+    productivity.py            Reminders, timers, Calendar, Notes
+    messaging.py               WhatsApp Desktop, iMessage, contacts lookup
+    computer.py                screenshot + vision, OCR, click_text, type_text, hotkeys
+    media.py                   Spotify / Apple Music controls
+    memory_tools.py            remember / recall / forget
+  voice/
+    stt.py                     latency-aware mic open callback + cancelable Whisper/Google STT
+    tts.py                     instant-abortable Edge / ElevenLabs / OpenAI / macOS say TTS
+    wakeword.py                openWakeWord / Porcupine wake-word listener
+  interfaces/
+    desktop_app.py             pywebview macOS desktop app + Python/JS bridge
+    web/index.html             sidebar (Chats + Memory), status orb, 4 dedicated controls
+    voice.py                   background voice worker with real mic-ready & cancel sync
+    notch_ui.py                VoiceController state machine + Mac Notch capsule
+    cli.py                     terminal chat interface
+    telegram_bot.py            Telegram remote control bot
 ```
 
-**Adding a new skill** is one function:
+---
 
-```python
-from jarvis.tools.registry import tool
-
-@tool("Describe what it does for the LLM", {"city": "City name"})
-def my_tool(city: str) -> str:
-    return "result"
-```
-(then import the module in `jarvis/tools/__init__.py`).
-
-## 5. Safety
+## Safety
 
 `CONFIRM_MODE=dangerous` (default) asks before running shell commands, AppleScript, sending emails/messages,
-writing/moving/trashing files and power actions. Set `never` for full autonomy, `always` for maximum caution.
-Telegram only obeys user IDs in `TELEGRAM_ALLOWED_USER_IDS`. Keep `.env` private (it's in `.gitignore`).
-
-## 6. Ideas to extend
-Vector-DB memory (ChromaDB) for documents · Google Calendar/Gmail OAuth APIs · Iron-Man HUD web UI (FastAPI) ·
-LaunchAgent to auto-start at login · Home automation (Home Assistant API) · Proactive morning briefing on a schedule.
+writing/moving/trashing files, and power actions. Telegram obeys only user IDs listed in `TELEGRAM_ALLOWED_USER_IDS`.
+Keep `.env` private (it is excluded by `.gitignore`).

@@ -30,7 +30,7 @@ PROVIDERS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY"),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash", "GEMINI_API_KEY"),
     "anthropic": ("https://api.anthropic.com/v1/", "claude-sonnet-4-5", "ANTHROPIC_API_KEY"),
-    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
+    "groq": ("https://api.groq.com/openai/v1", "qwen/qwen3.8-27b", "GROQ_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5", "OPENROUTER_API_KEY"),
     "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY"),
     "ollama": ("http://localhost:11434/v1", "llama3.2:latest", ""),
@@ -74,6 +74,15 @@ class Config:
     LLM_CLOUD_BASE_URL = _get("LLM_CLOUD_BASE_URL") or _cl_base
     LLM_CLOUD_MODEL = _get("LLM_CLOUD_MODEL") or _cl_model
     LLM_CLOUD_API_KEY = _get("LLM_CLOUD_API_KEY") or (_get(_cl_key_env) if _cl_key_env else "") or ""
+    GROQ_SECONDARY_MODEL = _get("GROQ_SECONDARY_MODEL", "openai/gpt-oss-20b")
+
+    # Dedicated Q&A model (normal questions & Q&A PDF/image outputs)
+    QA_LLM_PROVIDER = _get("QA_LLM_PROVIDER", "gemini").lower()
+    _qa_base, _qa_model, _qa_key_env = PROVIDERS.get(QA_LLM_PROVIDER, PROVIDERS["gemini"])
+    QA_LLM_BASE_URL = _get("QA_LLM_BASE_URL") or _qa_base
+    QA_LLM_MODEL = _get("QA_LLM_MODEL") or "gemini-2.5-flash"
+    QA_LLM_FALLBACK_MODEL = _get("QA_LLM_FALLBACK_MODEL") or "gemini-2.5-flash-lite"
+    QA_LLM_API_KEY = _get("QA_LLM_API_KEY") or (_get(_qa_key_env) if _qa_key_env else "") or ""
 
     # Safety
     CONFIRM_MODE = _get("CONFIRM_MODE", "dangerous").lower()  # always | dangerous | never
@@ -95,6 +104,7 @@ class Config:
     FOLLOW_UP_SECONDS = float(_get("FOLLOW_UP_SECONDS", "6") or 6)
     ELEVENLABS_API_KEY = _get("ELEVENLABS_API_KEY")
     ELEVENLABS_VOICE_ID = _get("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
+    GEMINI_API_KEY = _get("GEMINI_API_KEY")
     OPENAI_API_KEY = _get("OPENAI_API_KEY")
     GROQ_API_KEY = _get("GROQ_API_KEY")
 

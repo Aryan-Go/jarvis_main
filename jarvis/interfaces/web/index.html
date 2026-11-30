@@ -6,137 +6,524 @@
 <title>Jarvis</title>
 <style>
   :root {
-    --bg: #0b0d12; --panel: #12151c; --panel2: #181c25; --line: #232837;
-    --text: #e8ebf2; --muted: #8a91a3; --accent: #30d158;
-    --user: #2b5cff; --radius: 16px;
+    --bg: #090b10;
+    --sidebar: #0e1118;
+    --panel: #131722;
+    --panel2: #191f2e;
+    --line: rgba(255, 255, 255, 0.08);
+    --text: #eef1f8;
+    --muted: #8a94a8;
+    --accent: #ff9f0a;
+    --green: #30d158;
+    --amber: #ff9f0a;
+    --purple: #bf5af2;
+    --blue: #0a84ff;
+    --red: #ff453a;
+    --user: #2563eb;
+    --radius: 14px;
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
-    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; -webkit-font-smoothing: antialiased; }
-  body { display: flex; flex-direction: column; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13.5px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  body { display: flex; }
 
-  header { display: flex; align-items: center; gap: 14px; padding: 18px 20px 14px;
-    border-bottom: 1px solid var(--line); background: linear-gradient(180deg, #11141b, var(--bg)); }
-  .orb { width: 44px; height: 44px; border-radius: 50%; flex: none; position: relative;
-    background: radial-gradient(circle at 35% 30%, #fff8, transparent 45%), var(--accent);
-    box-shadow: 0 0 22px var(--accent); transition: background .4s, box-shadow .4s; }
-  .orb::after { content: ""; position: absolute; inset: -6px; border-radius: 50%;
-    border: 2px solid var(--accent); opacity: .5; animation: pulse 2s infinite; }
-  @keyframes pulse { 0% { transform: scale(.9); opacity: .6 } 100% { transform: scale(1.35); opacity: 0 } }
-  .title h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: .2px; }
-  .title p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
-  .spacer { flex: 1; }
-  .iconbtn { width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--line);
+  /* Sidebar */
+  aside {
+    width: 260px; min-width: 260px; height: 100%;
+    background: var(--sidebar); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column;
+    transition: width .2s ease, min-width .2s ease, opacity .2s ease;
+  }
+  aside.collapsed { width: 0; min-width: 0; overflow: hidden; border-right: 0; opacity: 0; }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 14px 10px; border-bottom: 1px solid var(--line);
+  }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; background: #141925; }
+  .brand-name { font-weight: 700; font-size: 14.5px; letter-spacing: .2px; }
+  .brand-sub { font-size: 11px; color: var(--muted); }
+  .newchat {
+    margin-left: auto; border: 1px solid var(--line); background: var(--panel2);
+    color: var(--text); border-radius: 9px; padding: 5px 10px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  .newchat:hover { background: #222a3d; border-color: rgba(255,255,255,0.18); }
+
+  .tabs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+    margin: 10px 12px 6px; padding: 3px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line);
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 6px 8px; border-radius: 7px; font-size: 12px; font-weight: 600; cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .tab.active { background: var(--panel2); color: var(--text); }
+
+  .side-body { flex: 1; overflow-y: auto; padding: 6px 10px 12px; }
+  .side-pane { display: none; flex-direction: column; gap: 6px; }
+  .side-pane.active { display: flex; }
+
+  .sess {
+    position: relative; padding: 9px 28px 9px 10px; border-radius: 10px;
+    border: 1px solid transparent; cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  .sess:hover { background: var(--panel); }
+  .sess.active { background: var(--panel2); border-color: rgba(10, 132, 255, 0.4); }
+  .sess-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sess-prev { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .sess-meta { font-size: 10.5px; color: #6c768b; margin-top: 2px; }
+  .sess-del {
+    position: absolute; right: 6px; top: 8px; width: 20px; height: 20px;
+    border: 0; background: transparent; color: var(--muted); border-radius: 6px;
+    cursor: pointer; opacity: 0; font-size: 13px; line-height: 20px; text-align: center;
+  }
+  .sess:hover .sess-del { opacity: 1; }
+  .sess-del:hover { background: rgba(255, 69, 58, 0.2); color: var(--red); }
+
+  .mem-form {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 8px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line);
+    margin-bottom: 6px;
+  }
+  .mem-form input {
+    width: 100%; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    border-radius: 7px; padding: 6px 8px; font: inherit; font-size: 12px; outline: 0;
+  }
+  .mem-form input:focus { border-color: var(--blue); }
+  .mem-form button {
+    border: 0; background: var(--blue); color: #fff; border-radius: 7px;
+    padding: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .mem-card {
+    position: relative; padding: 8px 26px 8px 10px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line);
+  }
+  .mem-k { font-size: 11.5px; font-weight: 650; color: #93c5fd; }
+  .mem-v { font-size: 12px; color: var(--text); margin-top: 2px; word-break: break-word; }
+  .mem-del {
+    position: absolute; right: 6px; top: 6px; border: 0; background: transparent;
+    color: var(--muted); cursor: pointer; font-size: 13px; border-radius: 6px; width: 20px; height: 20px;
+  }
+  .mem-del:hover { color: var(--red); background: rgba(255,69,58,0.18); }
+
+  /* Main workspace */
+  .main { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; }
+
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(20, 25, 37, 0.9), rgba(9, 11, 16, 0.95));
+  }
+  .toggle-side {
+    width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--line);
     background: var(--panel); color: var(--text); cursor: pointer; font-size: 15px;
-    display: grid; place-items: center; transition: background .15s; }
-  .iconbtn:hover { background: var(--panel2); }
+  }
+  .toggle-side:hover { background: var(--panel2); }
 
-  #chat { flex: 1; overflow-y: auto; padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 10px; }
-  .empty { margin: auto; text-align: center; color: var(--muted); max-width: 280px; }
+  .orb {
+    width: 34px; height: 34px; border-radius: 50%; flex: none; position: relative;
+    background: radial-gradient(circle at 35% 30%, #fff8, transparent 45%), var(--accent);
+    box-shadow: 0 0 18px var(--accent); transition: background .3s, box-shadow .3s;
+  }
+  .orb::after {
+    content: ""; position: absolute; inset: -5px; border-radius: 50%;
+    border: 2px solid var(--accent); opacity: .45; animation: pulse 2s infinite;
+  }
+  .orb.off::after { animation: none; opacity: 0.15; }
+  @keyframes pulse { 0% { transform: scale(.92); opacity: .6 } 100% { transform: scale(1.32); opacity: 0 } }
+
+  .head-info { min-width: 0; }
+  .head-info h1 { margin: 0; font-size: 14.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .head-info p { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
+  .spacer { flex: 1; }
+  .pill {
+    font-size: 11px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--muted);
+  }
+  .pill.live { color: var(--green); border-color: rgba(48, 209, 88, 0.45); background: rgba(48, 209, 88, 0.1); }
+  .pill.opening { color: var(--amber); border-color: rgba(255, 159, 10, 0.45); background: rgba(255, 159, 10, 0.1); }
+  .pill.thinking { color: var(--purple); border-color: rgba(191, 90, 242, 0.45); background: rgba(191, 90, 242, 0.1); }
+  .pill.speaking { color: var(--blue); border-color: rgba(10, 132, 255, 0.45); background: rgba(10, 132, 255, 0.12); }
+
+  #chat { flex: 1; overflow-y: auto; padding: 18px 18px 10px; display: flex; flex-direction: column; gap: 10px; }
+  .empty { margin: auto; text-align: center; color: var(--muted); max-width: 340px; }
   .empty b { color: var(--text); display: block; font-size: 15px; margin-bottom: 6px; }
-  .msg { max-width: 84%; padding: 10px 14px; border-radius: var(--radius); white-space: pre-wrap;
-    word-wrap: break-word; animation: in .18s ease-out; }
+
+  .msg { max-width: 82%; padding: 10px 14px; border-radius: var(--radius); white-space: pre-wrap; word-wrap: break-word; animation: in .16s ease-out; }
   @keyframes in { from { opacity: 0; transform: translateY(4px) } to { opacity: 1 } }
-  .user { align-self: flex-end; background: var(--user); border-bottom-right-radius: 5px; }
-  .assistant { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); border-bottom-left-radius: 5px; }
-  .tool, .system { align-self: center; max-width: 92%; font-size: 12px; color: var(--muted);
-    background: transparent; padding: 2px 8px; }
-  .tool::before { content: "⚙ "; }
-  .typing { align-self: flex-start; color: var(--muted); font-size: 12.5px; padding: 0 6px; display: none; }
+  .user { align-self: flex-end; background: var(--user); color: #fff; border-bottom-right-radius: 4px; }
+  .assistant { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+  .tool, .system { align-self: center; max-width: 92%; font-size: 11.5px; color: var(--muted); background: rgba(255,255,255,0.03); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; }
+  .tool::before { content: "⚙ "; color: #60a5fa; }
+
+  .attachments { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .file-chip {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 7px 11px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--line);
+    color: var(--text); font-size: 12px; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .file-chip:hover { background: #222a3d; border-color: rgba(59, 130, 246, 0.55); }
+  .file-chip span.act { margin-left: auto; color: #7cc4ff; font-weight: 600; }
+  .img-preview {
+    max-width: 100%; max-height: 260px; border-radius: 10px;
+    border: 1px solid var(--line); cursor: pointer; object-fit: contain;
+    background: #0b0d14;
+  }
+
+  .typing { align-self: flex-start; color: var(--muted); font-size: 12px; padding: 4px 18px; display: none; }
   .typing.on { display: block; }
 
-  footer { padding: 12px 14px 16px; border-top: 1px solid var(--line); background: var(--bg); }
-  .bar { display: flex; align-items: flex-end; gap: 8px; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 14px; padding: 6px 6px 6px 14px; }
-  .bar:focus-within { border-color: #3a4256; }
-  textarea { flex: 1; resize: none; border: 0; outline: 0; background: transparent; color: var(--text);
-    font: inherit; max-height: 120px; padding: 7px 0; }
-  .send { background: var(--user); border: 0; color: #fff; transition: background .15s, box-shadow .15s, transform .1s; }
-  .send.busy { background: #ff3b30; box-shadow: 0 0 14px rgba(255, 59, 48, .55); animation: busyPulse 1.4s infinite; }
-  .send.busy:hover { background: #ff5147; }
-  @keyframes busyPulse { 0%, 100% { box-shadow: 0 0 8px rgba(255, 59, 48, .45); } 50% { box-shadow: 0 0 18px rgba(255, 59, 48, .85); } }
-  .mic.live { background: var(--accent); color: #000; border-color: transparent; }
-  .mic.off { opacity: 0.55; border-color: #ff453a66; }
-  .row { display: flex; justify-content: space-between; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
-  .row label { cursor: pointer; user-select: none; }
+  /* Footer & 4 dedicated controls */
+  footer { padding: 10px 16px 14px; border-top: 1px solid var(--line); background: var(--bg); }
+  .bar {
+    display: flex; align-items: flex-end; gap: 8px;
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 6px 8px 6px 14px;
+  }
+  .bar:focus-within { border-color: rgba(59, 130, 246, 0.55); }
+  textarea {
+    flex: 1; resize: none; border: 0; outline: 0; background: transparent;
+    color: var(--text); font: inherit; max-height: 120px; padding: 7px 0;
+  }
+
+  .ctrl {
+    height: 34px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel2); color: var(--text); cursor: pointer;
+    font-size: 12px; font-weight: 600; padding: 0 10px;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    transition: background .15s, border-color .15s, box-shadow .15s, opacity .15s;
+  }
+  .ctrl:hover { background: #232b3e; }
+
+  /* 1. Mic toggle (latency-accurate) */
+  .ctrl.mic.off { color: var(--muted); border-color: rgba(255, 69, 58, 0.35); }
+  .ctrl.mic.opening {
+    background: rgba(255, 159, 10, 0.16); color: var(--amber);
+    border-color: rgba(255, 159, 10, 0.55); animation: amberPulse 1.1s infinite;
+  }
+  .ctrl.mic.live {
+    background: var(--green); color: #051b0b; border-color: transparent;
+    box-shadow: 0 0 14px rgba(48, 209, 88, 0.45);
+  }
+  @keyframes amberPulse { 0%, 100% { opacity: 1 } 50% { opacity: .65 } }
+
+  /* 2. Stop active command */
+  .ctrl.stopcmd { color: var(--muted); }
+  .ctrl.stopcmd.active {
+    background: var(--red); color: #fff; border-color: transparent;
+    box-shadow: 0 0 14px rgba(255, 69, 58, 0.55);
+  }
+
+  /* 3. Shut up / Mute TTS */
+  .ctrl.mute { color: var(--muted); }
+  .ctrl.mute.active {
+    background: rgba(10, 132, 255, 0.22); color: #7cc4ff;
+    border-color: rgba(10, 132, 255, 0.65);
+    box-shadow: 0 0 12px rgba(10, 132, 255, 0.35);
+  }
+
+  /* 4. Dedicated Send */
+  .ctrl.send {
+    background: var(--user); color: #fff; border-color: transparent; padding: 0 12px;
+  }
+  .ctrl.send:hover { background: #3b82f6; }
+  .ctrl.send:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .row { display: flex; justify-content: space-between; align-items: center; margin-top: 7px; color: var(--muted); font-size: 11px; }
+  .row label { cursor: pointer; user-select: none; display: inline-flex; align-items: center; gap: 5px; }
 </style>
 </head>
 <body>
-  <header>
-    <div class="orb" id="orb"></div>
-    <div class="title">
-      <h1 id="name">Jarvis</h1>
-      <p id="status">Starting…</p>
+  <aside id="sidebar">
+    <div class="brand">
+      <img src="icon.png" alt="Jarvis" onerror="this.style.display='none'">
+      <div>
+        <div class="brand-name" id="brandName">Jarvis</div>
+        <div class="brand-sub">macOS AI Assistant</div>
+      </div>
+      <button class="newchat" id="newChatBtn" title="Start a new chat">+ New</button>
     </div>
-    <div class="spacer"></div>
-    <button class="iconbtn" id="pauseBtn" title="Pause / resume listening">⏸</button>
-    <button class="iconbtn" id="stopBtn" title="Stop speaking">🔇</button>
-  </header>
 
-  <main id="chat">
-    <div class="empty" id="empty"><b>How can I help?</b>Say “Hey Jarvis”, press the mic, or type below.</div>
-  </main>
-  <div class="typing" id="typing">Jarvis is thinking…</div>
+    <div class="tabs">
+      <button class="tab active" data-tab="chats">Chats</button>
+      <button class="tab" data-tab="memory">Memory</button>
+    </div>
 
-  <footer>
-    <div class="bar">
-      <textarea id="input" rows="1" placeholder="Message Jarvis…"></textarea>
-      <button class="iconbtn mic" id="micBtn" title="Speak now">🎙</button>
-      <button class="iconbtn send" id="sendBtn" title="Send (Enter)">↑</button>
+    <div class="side-body">
+      <div class="side-pane active" id="pane-chats"></div>
+      <div class="side-pane" id="pane-memory">
+        <div class="mem-form">
+          <input id="memKey" placeholder="Fact key (e.g. favorite browser)">
+          <input id="memVal" placeholder="Value (e.g. Brave Browser)">
+          <button id="memSaveBtn">Save Fact</button>
+        </div>
+        <div id="memList"></div>
+      </div>
     </div>
-    <div class="row">
-      <label><input type="checkbox" id="speak" checked> Speak replies</label>
-      <span>Enter to send · Shift+Enter for newline</span>
-    </div>
-  </footer>
+  </aside>
+
+  <section class="main">
+    <header>
+      <button class="toggle-side" id="sideToggle" title="Toggle sidebar">☰</button>
+      <div class="orb off" id="orb"></div>
+      <div class="head-info">
+        <h1 id="chatTitle">New Chat</h1>
+        <p id="status">Starting…</p>
+      </div>
+      <div class="spacer"></div>
+      <span class="pill" id="statePill">Starting</span>
+    </header>
+
+    <main id="chat">
+      <div class="empty" id="empty">
+        <b>Ready when you are</b>
+        Toggle the mic, speak after the chime when “Mic Live” appears, or type below.
+      </div>
+    </main>
+    <div class="typing" id="typing">Jarvis is working on your command…</div>
+
+    <footer>
+      <div class="bar">
+        <textarea id="input" rows="1" placeholder="Message Jarvis…"></textarea>
+        <button class="ctrl mic off" id="micBtn" title="Toggle microphone on/off">🎙 Mic Off</button>
+        <button class="ctrl stopcmd" id="stopCmdBtn" title="Stop running command">⏹ Stop</button>
+        <button class="ctrl mute" id="muteBtn" title="Shut up (stop speaking)">🔇 Mute</button>
+        <button class="ctrl send" id="sendBtn" title="Send message (Enter)">↑ Send</button>
+      </div>
+      <div class="row">
+        <label><input type="checkbox" id="speak" checked> Speak replies</label>
+        <span>Enter to send · Shift+Enter for newline</span>
+      </div>
+    </footer>
+  </section>
 
 <script>
-  const COLORS = { listening: "#30d158", paused: "#ff9f0a", thinking: "#bf5af2", speaking: "#0a84ff", confirm: "#ffd60a" };
+  const COLORS = {
+    listening: "#30d158",
+    opening_mic: "#ff9f0a",
+    paused: "#6b7280",
+    thinking: "#bf5af2",
+    speaking: "#0a84ff",
+    confirm: "#ffd60a",
+  };
   const $ = (id) => document.getElementById(id);
   const chat = $("chat"), input = $("input"), sendBtn = $("sendBtn");
-  let state = "listening";
+  const micBtn = $("micBtn"), stopCmdBtn = $("stopCmdBtn"), muteBtn = $("muteBtn");
+
+  let state = "opening_mic";
   let busy = false;
+  let currentSessionId = null;
+  let sessions = [];
 
   const api = () => (window.pywebview && window.pywebview.api) || null;
 
-  function updateSendButton() {
-    sendBtn.classList.toggle("busy", busy);
-    sendBtn.textContent = busy ? "⏸" : "↑";
-    sendBtn.title = busy ? "Stop Jarvis and listen" : "Send (Enter)";
-    $("typing").classList.toggle("on", busy);
-    chat.scrollTop = chat.scrollHeight;
+  function renderControls() {
+    micBtn.classList.remove("live", "opening", "off");
+    if (state === "paused") {
+      micBtn.classList.add("off");
+      micBtn.textContent = "🎙 Mic Off";
+      micBtn.title = "Turn microphone on";
+    } else if (state === "opening_mic") {
+      micBtn.classList.add("opening");
+      micBtn.textContent = "⏳ Opening…";
+      micBtn.title = "Opening microphone…";
+    } else {
+      micBtn.classList.add("live");
+      micBtn.textContent = "🎙 Mic Live";
+      micBtn.title = "Turn microphone off";
+    }
+
+    const isSpeaking = state === "speaking";
+    const isWorking = busy || state === "thinking";
+    stopCmdBtn.classList.toggle("active", isWorking || isSpeaking);
+    muteBtn.classList.toggle("active", isSpeaking);
+    sendBtn.disabled = busy;
+    $("typing").classList.toggle("on", isWorking);
+
+    const pill = $("statePill");
+    pill.className = "pill";
+    if (state === "listening") { pill.classList.add("live"); pill.textContent = "Mic Live"; }
+    else if (state === "opening_mic") { pill.classList.add("opening"); pill.textContent = "Opening Mic"; }
+    else if (state === "thinking") { pill.classList.add("thinking"); pill.textContent = "Running"; }
+    else if (state === "speaking") { pill.classList.add("speaking"); pill.textContent = "Speaking"; }
+    else { pill.textContent = "Mic Off"; }
+  }
+
+  function renderSessions() {
+    const pane = $("pane-chats");
+    pane.innerHTML = "";
+    const cur = sessions.find((s) => s.id === currentSessionId);
+    if (cur) $("chatTitle").textContent = cur.title || "New Chat";
+    if (!sessions.length) {
+      pane.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:8px;">No chats yet.</div>';
+      return;
+    }
+    for (const s of sessions) {
+      const el = document.createElement("div");
+      el.className = "sess" + (s.id === currentSessionId ? " active" : "");
+      el.onclick = () => selectSession(s.id);
+
+      const title = document.createElement("div");
+      title.className = "sess-title";
+      title.textContent = s.title || "New Chat";
+
+      const prev = document.createElement("div");
+      prev.className = "sess-prev";
+      prev.textContent = s.preview || "Empty conversation";
+
+      const meta = document.createElement("div");
+      meta.className = "sess-meta";
+      meta.textContent = `${s.message_count || 0} msgs`;
+
+      const del = document.createElement("button");
+      del.className = "sess-del";
+      del.textContent = "×";
+      del.title = "Delete chat";
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        const res = await api()?.delete_session(s.id);
+        if (res) applySessionPayload(res);
+      };
+
+      el.append(title, prev, meta, del);
+      pane.appendChild(el);
+    }
+  }
+
+  function renderMemories(items) {
+    const list = $("memList");
+    list.innerHTML = "";
+    if (!items || !items.length) {
+      list.innerHTML = '<div style="color:var(--muted);font-size:12px;padding:6px;">No remembered facts yet.</div>';
+      return;
+    }
+    for (const m of items) {
+      const card = document.createElement("div");
+      card.className = "mem-card";
+      const k = document.createElement("div");
+      k.className = "mem-k";
+      k.textContent = m.key;
+      const v = document.createElement("div");
+      v.className = "mem-v";
+      v.textContent = m.value;
+      const del = document.createElement("button");
+      del.className = "mem-del";
+      del.textContent = "×";
+      del.title = "Forget";
+      del.onclick = async () => {
+        const next = await api()?.delete_memory(m.key);
+        if (next) renderMemories(next);
+      };
+      card.append(k, v, del);
+      list.appendChild(card);
+    }
+  }
+
+  function renderMessages(msgs) {
+    chat.innerHTML = "";
+    if (!msgs || !msgs.length) {
+      chat.innerHTML = '<div class="empty" id="empty"><b>Ready when you are</b>Toggle the mic, speak after the chime when “Mic Live” appears, or type below.</div>';
+      return;
+    }
+    for (const m of msgs) {
+      window.jarvis.addMessage(m.role, m.content);
+    }
+  }
+
+  function applySessionPayload(data) {
+    if (!data) return;
+    currentSessionId = data.current_session_id;
+    sessions = data.sessions || [];
+    renderSessions();
+    renderMessages(data.messages || []);
+  }
+
+  async function selectSession(id) {
+    if (!id || id === currentSessionId) return;
+    const res = await api()?.select_session(id);
+    if (res) applySessionPayload(res);
   }
 
   window.jarvis = {
     setState(s, text) {
       state = s;
-      const c = COLORS[s] || COLORS.listening;
+      const c = COLORS[s] || COLORS.paused;
       document.documentElement.style.setProperty("--accent", c);
-      $("status").textContent = (text || s).replace(/^\S+\s/, "");
-      $("pauseBtn").textContent = s === "paused" ? "▶" : "⏸";
-      const micBtn = $("micBtn");
-      micBtn.classList.toggle("live", s !== "paused");
-      micBtn.classList.toggle("off", s === "paused");
-      micBtn.title = s === "paused" ? "Turn mic on" : "Turn mic off";
-      if (s === "thinking" || s === "speaking") {
-        busy = true;
-        updateSendButton();
-      } else if (s === "listening" || s === "paused") {
-        busy = false;
-        updateSendButton();
-      }
+      $("orb").classList.toggle("off", s === "paused");
+      $("status").textContent = (text || s).replace(/^[^\w]+/, "").trim() || s;
+      if (s === "thinking" || s === "speaking") busy = true;
+      else if (s === "listening" || s === "opening_mic" || s === "paused") busy = false;
+      renderControls();
     },
     addMessage(role, text) {
       $("empty")?.remove();
       const el = document.createElement("div");
       el.className = "msg " + role;
-      el.textContent = text;
+      const body = document.createElement("div");
+      body.textContent = text;
+      el.appendChild(body);
+
+      if (role === "assistant" && typeof text === "string") {
+        const matches = text.match(/(?:\/Users\/|~\/)[^\s"'`<>|]+?\.(?:pdf|png|jpe?g|gif|webp|docx|md)/gi);
+        if (matches && matches.length) {
+          const seen = new Set();
+          const att = document.createElement("div");
+          att.className = "attachments";
+          for (const rawPath of matches) {
+            const p = rawPath.replace(/[.,;:!?)]+$/, "");
+            if (seen.has(p)) continue;
+            seen.add(p);
+            const fname = p.split("/").pop() || p;
+            if (/\.(png|jpe?g|gif|webp)$/i.test(p)) {
+              api()?.read_image_data_url(p).then((url) => {
+                if (!url) return;
+                const img = document.createElement("img");
+                img.className = "img-preview";
+                img.src = url;
+                img.title = `Click to open ${fname}`;
+                img.onclick = () => api()?.open_file(p);
+                att.appendChild(img);
+                chat.scrollTop = chat.scrollHeight;
+              });
+            } else {
+              const chip = document.createElement("button");
+              chip.type = "button";
+              chip.className = "file-chip";
+              chip.textContent = `📄 ${fname}`;
+              const act = document.createElement("span");
+              act.className = "act";
+              act.textContent = "Open";
+              chip.appendChild(act);
+              chip.onclick = () => api()?.open_file(p);
+              att.appendChild(chip);
+            }
+          }
+          el.appendChild(att);
+        }
+      }
+
       chat.appendChild(el);
       chat.scrollTop = chat.scrollHeight;
     },
     setBusy(b) {
       busy = !!b;
-      updateSendButton();
+      renderControls();
+    },
+    setSessions(list, curId) {
+      sessions = list || [];
+      if (curId) currentSessionId = curId;
+      renderSessions();
+    },
+    setMemories(items) {
+      renderMemories(items || []);
     },
   };
 
@@ -148,27 +535,67 @@
     window.jarvis.setBusy(true);
     api().send_text(t, $("speak").checked);
   }
-  function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 120) + "px"; }
+
+  function autosize() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 120) + "px";
+  }
 
   input.addEventListener("input", autosize);
-  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
-  sendBtn.onclick = () => {
-    if (busy) {
-      window.jarvis.setBusy(false);
-      api()?.stop_and_listen();
-    } else {
-      send();
-    }
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+
+  micBtn.onclick = async () => {
+    const res = await api()?.toggle_mic();
+    if (res) window.jarvis.setState(res.state, res.status);
   };
-  $("micBtn").onclick = () => api()?.toggle_pause();
-  $("pauseBtn").onclick = () => api()?.toggle_pause();
-  $("stopBtn").onclick = () => api()?.stop_speaking();
+  stopCmdBtn.onclick = async () => {
+    window.jarvis.setBusy(false);
+    const res = await api()?.stop_command();
+    if (res) window.jarvis.setState(res.state, res.status);
+  };
+  muteBtn.onclick = async () => {
+    const res = await api()?.stop_speaking();
+    if (res) window.jarvis.setState(res.state, res.status);
+  };
+  sendBtn.onclick = () => send();
+
+  $("sideToggle").onclick = () => $("sidebar").classList.toggle("collapsed");
+  $("newChatBtn").onclick = async () => {
+    const res = await api()?.create_session();
+    if (res) applySessionPayload(res);
+    input.focus();
+  };
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.onclick = async () => {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".side-pane").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $("pane-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "memory") {
+        const mems = await api()?.list_memories();
+        if (mems) renderMemories(mems);
+      }
+    };
+  });
+
+  $("memSaveBtn").onclick = async () => {
+    const k = $("memKey").value.trim(), v = $("memVal").value.trim();
+    if (!k || !v || !api()) return;
+    $("memKey").value = ""; $("memVal").value = "";
+    const next = await api().add_memory(k, v);
+    renderMemories(next);
+  };
 
   window.addEventListener("pywebviewready", async () => {
     const info = await api().get_info();
-    $("name").textContent = info.name;
+    $("brandName").textContent = info.name;
     document.title = info.name;
-    $("input").placeholder = `Message ${info.name}…`;
+    input.placeholder = `Message ${info.name}…`;
+    applySessionPayload(info);
+    renderMemories(info.memories || []);
     window.jarvis.setState(info.state, info.status);
     input.focus();
   });

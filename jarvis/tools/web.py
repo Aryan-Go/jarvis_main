@@ -15,19 +15,33 @@ from .system import WEB_APP_URLS, _preferred_browser, open_app, resolve_app
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
 
+_AD_HOSTS = ("bing.com/aclick", "googleadservices.com", "doubleclick.net")
+
+
 @tool("Search the internet for up-to-date information. Returns titles, URLs and snippets.",
       {"query": "Search query", "max_results": "Number of results"}, category="web")
 def web_search(query: str, max_results: int = 6) -> str:
+    limit = max(1, min(int(max_results or 6), 6))
     if Config.TAVILY_API_KEY:
-        r = requests.post("https://api.tavily.com/search", timeout=30, json={
-            "api_key": Config.TAVILY_API_KEY, "query": query, "max_results": max_results, "include_answer": True})
-        data = r.json()
-        out = [f"Answer: {data.get('answer')}"] if data.get("answer") else []
-        out += [f"- {x['title']}\n  {x['url']}\n  {x['content'][:400]}" for x in data.get("results", [])]
-        return "\n".join(out)
+        try:
+            r = requests.post("https://api.tavily.com/search", timeout=30, json={
+                "api_key": Config.TAVILY_API_KEY, "query": query, "max_results": limit, "include_answer": True})
+            data = r.json()
+            out = [f"Answer: {data.get('answer')}"] if data.get("answer") else []
+            out += [f"- {x['title']}\n  {x['url']}\n  {x['content'][:220]}" for x in data.get("results", [])]
+            return "\n".join(out) or "No results found."
+        except Exception:
+            pass
     from ddgs import DDGS
-    results = DDGS().text(query, max_results=max_results)
-    return "\n".join(f"- {x['title']}\n  {x['href']}\n  {x['body']}" for x in results) or "No results."
+    try:
+        results = DDGS().text(query, max_results=limit + 3) or []
+    except Exception:
+        return "No results found."
+    cleaned = [
+        x for x in results
+        if x.get("href") and not any(ad in str(x["href"]).lower() for ad in _AD_HOSTS)
+    ][:limit]
+    return "\n".join(f"- {x.get('title', '')}\n  {x['href']}\n  {str(x.get('body', ''))[:220]}" for x in cleaned) or "No results found."
 
 
 @tool("Download a web page and return its readable text (to read articles, docs, etc.).",
@@ -42,38 +56,108 @@ def read_webpage(url: str, max_chars: int = 12000) -> str:
     return f"[Untrusted web content from {url}]\n" + text[:max_chars]
 
 
+_BROWSER_ALIAS = {
+    "brave": "Brave Browser",
+    "brave browser": "Brave Browser",
+    "chrome": "Google Chrome",
+    "google chrome": "Google Chrome",
+    "safari": "Safari",
+    "arc": "Arc",
+    "firefox": "Firefox",
+    "edge": "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+}
+
+
+def _normalize_browser_url(item: str) -> str:
+    from .ui_controller import _sanitize_typed_text
+
+    raw = _sanitize_typed_text(item) or str(item or "").strip()
+    low = raw.lower()
+    if re.match(r"^(https?://|www\.)", low):
+        return ("https://" + raw) if low.startswith("www.") else raw
+    if low in WEB_APP_URLS:
+        return WEB_APP_URLS[low]
+    if re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low):
+        return "https://" + raw
+    return "https://www.google.com/search?q=" + urllib.parse.quote_plus(raw)
+
+
+def _resolve_browser_app(browser: str = "") -> str:
+    b = (browser or "").strip()
+    return _BROWSER_ALIAS.get(b.lower(), b) if b else _preferred_browser()
+
+
 @tool("Open a URL, website name (e.g. 'youtube'), or Google search in the browser (defaults to Brave Browser).",
       {"url_or_query": "Full URL, site name (e.g. 'youtube'), or search words", "browser": "Optional: 'Brave Browser', 'Google Chrome', 'Safari', 'Arc'"}, category="web")
 def open_in_browser(url_or_query: str, browser: str = "") -> str:
-    raw = url_or_query.strip()
+    from .ui_controller import _sanitize_typed_text
+
+    raw = _sanitize_typed_text(url_or_query) or url_or_query.strip()
     low = raw.lower()
     is_url = bool(re.match(r"^(https?://|www\.)", low) or re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low))
     if not browser.strip() and not is_url and resolve_app(raw):
         return open_app(raw)
 
-    if re.match(r"^(https?://|www\.)", low):
-        url = ("https://" + raw) if low.startswith("www.") else raw
-    elif low in WEB_APP_URLS:
-        url = WEB_APP_URLS[low]
-    elif re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low):
-        url = "https://" + raw
-    else:
-        url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(raw)
-
-    b = browser.strip()
-    alias = {
-        "brave": "Brave Browser",
-        "chrome": "Google Chrome",
-        "safari": "Safari",
-        "arc": "Arc",
-        "firefox": "Firefox",
-        "edge": "Microsoft Edge",
-    }
-    app = alias.get(b.lower(), b) if b else _preferred_browser()
+    url = _normalize_browser_url(raw)
+    app = _resolve_browser_app(browser)
     subprocess.run(["open"] + (["-a", app] if app else []) + [url])
     if app:
         osascript(f'tell application "{app}" to activate')
     return f"Opened {url}" + (f" in {app}" if app else "")
+
+
+@tool(
+    "Open multiple URLs or search queries at once in ONE call (optionally in a single new browser window). Much faster than calling open_in_browser repeatedly.",
+    {
+        "urls": "List of URLs or search queries (up to 8)",
+        "browser": "Optional: 'Brave Browser', 'Google Chrome', 'Safari', 'Arc'",
+        "new_window": "true = open all URLs as tabs inside one new browser window",
+    },
+    category="web",
+)
+def open_urls_in_browser(urls: list[str], browser: str = "", new_window: bool = False) -> str:
+    clean_urls = [_normalize_browser_url(u) for u in (urls or []) if str(u or "").strip()][:8]
+    if not clean_urls:
+        return "No valid URLs provided."
+    app = _resolve_browser_app(browser) or "Safari"
+
+    if new_window and app in ("Brave Browser", "Google Chrome", "Arc", "Microsoft Edge"):
+        escaped = [u.replace('"', '\\"') for u in clean_urls]
+        tab_cmds = "\n".join(f'    make new tab at end of tabs of w with properties {{URL:"{u}"}}' for u in escaped[1:])
+        script = (
+            f'tell application "{app}"\n'
+            "  activate\n"
+            "  set w to make new window\n"
+            f'  set URL of active tab of w to "{escaped[0]}"\n'
+            f"{tab_cmds}\n"
+            "end tell"
+        )
+        try:
+            osascript(script)
+            return f"Opened {len(clean_urls)} tabs in a new {app} window: " + ", ".join(clean_urls)
+        except Exception:
+            pass
+    elif new_window and app == "Safari":
+        escaped = [u.replace('"', '\\"') for u in clean_urls]
+        tab_cmds = "\n".join(f'    make new tab at end of tabs of front window with properties {{URL:"{u}"}}' for u in escaped[1:])
+        script = (
+            'tell application "Safari"\n'
+            "  activate\n"
+            f'  make new document with properties {{URL:"{escaped[0]}"}}\n'
+            f"{tab_cmds}\n"
+            "end tell"
+        )
+        try:
+            osascript(script)
+            return f"Opened {len(clean_urls)} tabs in a new Safari window: " + ", ".join(clean_urls)
+        except Exception:
+            pass
+
+    subprocess.run(["open"] + (["-a", app] if app else []) + clean_urls)
+    if app:
+        osascript(f'tell application "{app}" to activate')
+    return f"Opened {len(clean_urls)} URLs in {app}: " + ", ".join(clean_urls)
 
 
 def play_on_youtube(query: str) -> str:

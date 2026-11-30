@@ -29,8 +29,10 @@ rm -rf "$LOCAL_APP"
 mkdir -p "$LOCAL_APP/Contents/MacOS"
 mkdir -p "$LOCAL_APP/Contents/Resources"
 
-# 3. Copy system app icon
-if [ -f "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns" ]; then
+# 3. Copy custom Jarvis app icon (fallback to system icon if missing)
+if [ -f "$PROJECT_DIR/assets/AppIcon.icns" ]; then
+    cp "$PROJECT_DIR/assets/AppIcon.icns" "$LOCAL_APP/Contents/Resources/AppIcon.icns"
+elif [ -f "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns" ]; then
     cp "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns" "$LOCAL_APP/Contents/Resources/AppIcon.icns"
 fi
 
@@ -72,8 +74,15 @@ cat << 'EOF' > "$LOCAL_APP/Contents/Info.plist"
 </plist>
 EOF
 
-# 5. Create executable launcher script
-cat << EOF > "$LOCAL_APP/Contents/MacOS/jarvis_launcher"
+# 5. Build native embedded-Python executable (single Jarvis Dock app, no duplicate Python icon)
+PY_FW_HDR="/Library/Frameworks/Python.framework/Versions/3.12/include/python3.12"
+PY_FW_LIB="/Library/Frameworks/Python.framework/Versions/3.12/Python"
+if command -v clang >/dev/null 2>&1 && [ -f "$PROJECT_DIR/scratch_build/jarvis_launcher.c" ] && [ -f "$PY_FW_LIB" ]; then
+    clang -arch arm64 -O2 -I"$PY_FW_HDR" "$PY_FW_LIB" \
+        "$PROJECT_DIR/scratch_build/jarvis_launcher.c" \
+        -o "$LOCAL_APP/Contents/MacOS/jarvis_launcher"
+else
+    cat << EOF > "$LOCAL_APP/Contents/MacOS/jarvis_launcher"
 #!/bin/bash
 PROJECT_DIR="$PROJECT_DIR"
 cd "\$PROJECT_DIR" || exit 1
@@ -81,6 +90,7 @@ export PATH="/usr/local/bin:/opt/homebrew/bin:\$PATH"
 mkdir -p "\$PROJECT_DIR/data"
 exec /usr/bin/arch -arm64 "\$PROJECT_DIR/.venv/bin/python" "\$PROJECT_DIR/main.py" >> "\$PROJECT_DIR/data/jarvis_app.log" 2>&1
 EOF
+fi
 
 chmod +x "$LOCAL_APP/Contents/MacOS/jarvis_launcher"
 touch "$LOCAL_APP"

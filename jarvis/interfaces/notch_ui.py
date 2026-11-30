@@ -31,24 +31,29 @@ class VoiceController:
     """Thread-safe controller coordinating voice recognition and notch UI state."""
 
     STATE_LISTENING = "listening"
+    STATE_OPENING_MIC = "opening_mic"
     STATE_PAUSED = "paused"
     STATE_THINKING = "thinking"
     STATE_SPEAKING = "speaking"
     STATE_CONFIRM = "confirm"
 
     def __init__(self) -> None:
-        self.state: str = self.STATE_LISTENING
-        self.status_text: str = "🎙️ Listening..."
+        self.state: str = self.STATE_OPENING_MIC
+        self.status_text: str = "⏳ Starting..."
         self._lock = threading.Lock()
         self._pause_event = threading.Event()
         self._pause_event.set()  # set = active/unpaused; cleared = paused
         self._immediate_listen_event = threading.Event()
         self._stop_event = threading.Event()
         self._wake_interrupt = threading.Event()
+        self._mic_cancel = threading.Event()
         self._listeners: list[Callable[[str, str], None]] = []
         self._msg_listeners: list[Callable[[str, str], None]] = []
         self.agent_lock = threading.Lock()  # serialises voice + typed requests
         self.on_stop: Callable[[], None] | None = None
+
+    def get_mic_cancel_event(self) -> threading.Event:
+        return self._mic_cancel
 
     def subscribe_messages(self, callback: Callable[[str, str], None]) -> None:
         with self._lock:
@@ -111,8 +116,9 @@ class VoiceController:
     def pause(self) -> None:
         with self._lock:
             self.state = self.STATE_PAUSED
-            self.status_text = "⏸️ Paused (Click to Start)"
+            self.status_text = "🎙️ Mic Off"
             self._pause_event.clear()
+            self._mic_cancel.set()
             self._wake_interrupt.set()
         tts.stop()
         _chime("Bottle")
@@ -120,15 +126,23 @@ class VoiceController:
 
     def resume(self) -> None:
         with self._lock:
-            self.state = self.STATE_LISTENING
-            self.status_text = "🎙️ Listening..."
+            self.state = self.STATE_OPENING_MIC
+            self.status_text = "⏳ Opening mic..."
+            self._mic_cancel.clear()
             self._pause_event.set()
             self._immediate_listen_event.set()
             self._wake_interrupt.set()
-        _chime("Tink")
         self._notify()
 
-    def set_listening(self, text: str = "🎙️ Listening...") -> None:
+    def set_opening_mic(self, text: str = "⏳ Opening mic...") -> None:
+        with self._lock:
+            if not self._pause_event.is_set() or self._stop_event.is_set():
+                return
+            self.state = self.STATE_OPENING_MIC
+            self.status_text = text
+        self._notify()
+
+    def set_listening(self, text: str = "🎙️ Mic live — Speak now") -> None:
         with self._lock:
             if not self._pause_event.is_set() or self._stop_event.is_set():
                 return
@@ -162,6 +176,7 @@ class VoiceController:
     def request_stop(self) -> None:
         with self._lock:
             self._stop_event.set()
+            self._mic_cancel.set()
             self._pause_event.set()
             self._wake_interrupt.set()
         tts.stop()
@@ -221,7 +236,7 @@ class NotchPillView(AppKit.NSView):
         path.fill()
 
         # Border color based on assistant state
-        if self._state == VoiceController.STATE_PAUSED:
+        if self._state in (VoiceController.STATE_PAUSED, VoiceController.STATE_OPENING_MIC):
             stroke_color = AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 0.624, 0.039, 0.9)  # amber
             stroke_width = 1.4
         elif self._state == VoiceController.STATE_THINKING:

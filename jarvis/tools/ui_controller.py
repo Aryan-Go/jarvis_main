@@ -17,11 +17,34 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
-from . import computer, icon_parser
+from . import browser_dom, computer, icon_parser
 from .registry import tool
+
+_ui_cancel = threading.Event()
+
+
+def cancel_ui_automation() -> None:
+    """Signal any active ui_automate / exec_actions loop to stop immediately."""
+    _ui_cancel.set()
+
+
+def clear_ui_cancel() -> None:
+    """Reset the cooperative UI automation cancel signal."""
+    _ui_cancel.clear()
+
+
+def is_ui_cancelled() -> bool:
+    """Return True if UI automation cancellation has been requested."""
+    return _ui_cancel.is_set()
+
+
+def _interruptible_sleep(seconds: float) -> bool:
+    """Sleep up to `seconds`, returning True immediately if UI automation was cancelled."""
+    return _ui_cancel.wait(timeout=max(0.0, float(seconds)))
 
 KEYS = {
     "enter": "enter", "return": "enter", "tab": "tab", "escape": "esc", "esc": "esc",
@@ -58,6 +81,16 @@ def _sh(*args: str, timeout: float = 5.0) -> str:
 
 def front_app() -> str:
     """Return the lowercased name of the currently frontmost macOS application."""
+    try:
+        from AppKit import NSWorkspace
+
+        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front is not None:
+            name = str(front.localizedName() or "").strip().lower()
+            if name:
+                return name
+    except Exception:
+        pass
     return _sh(
         "osascript",
         "-e",
@@ -248,9 +281,31 @@ def _vision_ocr(
 
 
 def inspect_ui(max_elements: int = 50, max_ocr: int = 80, include_icons: bool = True) -> dict:
-    """Inspect the active window across any monitor using JXA AX, Apple Vision OCR, and icons."""
+    """Inspect the active window using browser DOM first (for supported browsers), falling back to JXA AX, OCR, and icons."""
     sw, shh = screen_size()
     win_frame = _front_window_frame()
+    app = front_app()
+    dom_hint = ""
+
+    if browser_dom.resolve_dom_browser(app) is not None:
+        dom = browser_dom.extract_browser_dom(app, max_elements=max(max_elements, 80))
+        if dom.get("ok") and dom.get("elements"):
+            return {
+                "ok": True,
+                "source": "dom",
+                "front_app": app,
+                "window_title": dom.get("window_title", ""),
+                "url": dom.get("url", ""),
+                "screen_size": [sw, shh],
+                "window_frame": list(win_frame) if win_frame else None,
+                "elements": dom["elements"],
+                "icons": [],
+                "ocr_text": [],
+            }
+        if dom.get("hint"):
+            dom_hint = str(dom["hint"])
+            print(f"[ui] {dom_hint}", file=sys.stderr)
+
     shot_path: str | None = None
     if computer.check_screen_recording(prompt=False):
         cand = tempfile.mktemp(suffix=".png")
@@ -277,7 +332,7 @@ def inspect_ui(max_elements: int = 50, max_ocr: int = 80, include_icons: bool = 
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_front = pool.submit(front_app)
+            f_front = pool.submit(front_app) if not app else None
             f_jxa = pool.submit(_jxa_elements, max_elements)
             f_ocr = pool.submit(_vision_ocr, max_ocr, shot_path, win_frame) if shot_path else None
             if shot_path and include_icons and icon_parser.is_available():
@@ -288,7 +343,8 @@ def inspect_ui(max_elements: int = 50, max_ocr: int = 80, include_icons: bool = 
                     f_icons = pool.submit(icon_parser.detect_icons, shot_path, sw, shh, 8)
             else:
                 f_icons = None
-            app = f_front.result()
+            if f_front is not None:
+                app = f_front.result()
             win_title, elements = f_jxa.result()
             ocr_items = f_ocr.result() if f_ocr else []
             icons = f_icons.result() if f_icons else []
@@ -296,8 +352,9 @@ def inspect_ui(max_elements: int = 50, max_ocr: int = 80, include_icons: bool = 
         if shot_path and os.path.exists(shot_path):
             os.remove(shot_path)
 
-    return {
+    out = {
         "ok": True,
+        "source": "ax_ocr",
         "front_app": app,
         "window_title": win_title,
         "screen_size": [sw, shh],
@@ -306,6 +363,9 @@ def inspect_ui(max_elements: int = 50, max_ocr: int = 80, include_icons: bool = 
         "icons": icons,
         "ocr_text": ocr_items,
     }
+    if dom_hint:
+        out["dom_hint"] = dom_hint
+    return out
 
 
 def find_text_on_screen(target: str) -> tuple[int, int] | None:
@@ -335,12 +395,67 @@ def find_text_on_screen(target: str) -> tuple[int, int] | None:
     return best[1] if best else None
 
 
+_JSON_LEAK_RE = re.compile(r'"(?:op|type|actions|done|id|keys|amount)"\s*:', re.I)
+
+_UI_QUERY_NOISE = {
+    "bar", "box", "input", "input field", "search bar", "search box", "search input",
+    "the search bar", "the search box", "the search input field", "field",
+    "music", "song", "songs", "the song", "first", "first song", "the first song",
+    "the first music", "the first result", "it", "results", "result", "press enter",
+}
+
+
+def _sanitize_typed_text(raw: object, fallback: str = "") -> str:
+    """Ensure text to be typed or searched is clean plain text — never raw JSON, code fences, or Python dicts."""
+    if isinstance(raw, dict):
+        inner = raw.get("query") or raw.get("text")
+        if isinstance(inner, str):
+            raw = inner
+        else:
+            return fallback
+    elif isinstance(raw, (list, tuple, set)):
+        return fallback
+
+    s = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not s:
+        return fallback
+
+    # Strip accidental markdown code fences
+    m_fence = re.match(r"^```(?:\w+)?\s*(.*?)\s*```$", s, re.DOTALL)
+    if m_fence:
+        s = m_fence.group(1).strip()
+
+    # If the string is JSON or contains JSON action payload keys, unwrap 'query'/'text' or reject it
+    if s.startswith(("{", "[")) or _JSON_LEAK_RE.search(s):
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                cand = parsed.get("query") or parsed.get("text")
+                if isinstance(cand, str) and not _JSON_LEAK_RE.search(cand):
+                    s = re.sub(r"\s+", " ", cand).strip()
+                else:
+                    return fallback
+            else:
+                return fallback
+        except Exception:
+            return fallback
+
+    # Strip matching outer quotes
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'", "`"):
+        s = s[1:-1].strip()
+    return s or fallback
+
+
 def _paste_text(text: str) -> None:
+    clean = _sanitize_typed_text(text)
+    if not clean:
+        return
     old = _sh("pbpaste")
-    subprocess.run(["pbcopy"], input=str(text), text=True)
+    subprocess.run(["pbcopy"], input=clean, text=True)
+    time.sleep(0.06)
     import pyautogui
     pyautogui.hotkey("command", "v")
-    time.sleep(0.15)
+    time.sleep(0.25)
     subprocess.run(["pbcopy"], input=old, text=True)
 
 
@@ -354,6 +469,18 @@ def exec_actions(actions: list[dict]) -> dict:
     problems: list[str] = []
 
     for act in actions:
+        if is_ui_cancelled():
+            problems.append("Stopped by user.")
+            return {
+                "ok": True,
+                "success": False,
+                "cancelled": True,
+                "problem": "Stopped by user.",
+                "executed": executed,
+                "front_app": front_app(),
+                "reply": "Stopped by user.",
+                "replies": replies,
+            }
         if not isinstance(act, dict):
             continue
         t = act.get("type")
@@ -421,7 +548,9 @@ def exec_actions(actions: list[dict]) -> dict:
                 pyautogui.screenshot(p)
                 replies.append(f"Saved {p}")
             elif t == "wait":
-                time.sleep(min(max(float(act.get("seconds", 0.5)), 0.1), 5.0))
+                if _interruptible_sleep(min(max(float(act.get("seconds", 0.5)), 0.1), 5.0)):
+                    problems.append("Stopped by user.")
+                    break
                 replies.append("Waited")
             elif t == "applescript" and act.get("script"):
                 script = str(act["script"])
@@ -493,7 +622,7 @@ def try_fast_command(user_text: str) -> str | None:
 
 
 @tool(
-    "Inspect the live UI of the active app on screen (returns front_app, window_title, interactive Accessibility elements with (x, y), and OCR text with (x, y)).",
+    "Inspect the live UI of the active app on screen (uses live browser DOM with exact screen (x, y) coordinates when a browser is active, falling back to Accessibility elements + OCR).",
     {},
     category="computer",
 )
@@ -599,35 +728,74 @@ def _scale_action_coords(actions: list[dict], img_w: int, img_h: int, sw: int, s
     return scaled
 
 
-def _try_spotify_search_uri(target_app: str, goal: str) -> str | None:
-    """Jump directly to Spotify search results via spotify:search:<query> URI to skip slow typing steps."""
-    if target_app.replace(".app", "").strip().lower() != "spotify":
-        return None
+def _looks_like_ui_noise(q: str) -> bool:
+    low = re.sub(r"\s+", " ", (q or "")).strip().lower()
+    if not low or len(low) < 2 or low in _UI_QUERY_NOISE:
+        return True
+    if re.search(r"\b(?:search\s+(?:bar|box|input|field)|press\s+enter|at\s+the\s+top\s+of|click\s+the|play\s+button|results\s+for)\b", low):
+        return True
+    if low.startswith(("bar ", "box ", "input field", "results for ")):
+        return True
+    return False
+
+
+def _regex_fallback_query(goal: str) -> str:
     g = re.sub(r"\s+", " ", (goal or "")).strip()
-    query = ""
-    m = re.search(
-        r"\bsearch\s+(?:for\s+)?(.+?)(?:\s+(?:and|then)\s+(?:play|click|open)\b|\s+in\s+spotify\b|$)",
+    # Prefer explicitly quoted query if present (e.g., type "Shreya Ghoshal")
+    qm = re.search(r'(?:type|search(?:\s+for)?)\s+["\']([^"\']{2,80})["\']', g, re.I)
+    if qm and not _looks_like_ui_noise(qm.group(1)):
+        return qm.group(1).strip()
+
+    # Handle "search results for <query>"
+    rm = re.search(r"\bsearch\s+results\s+for\s+([^,.;]+?)(?:\s*,|\s+(?:click|and|then)\b|$)", g, re.I)
+    if rm and not _looks_like_ui_noise(rm.group(1)):
+        return rm.group(1).strip()
+
+    # Handle "type <query> into/press"
+    tm = re.search(r"\btype\s+(?!the\s+search\b)([^,]+?)(?:\s+(?:into|in)\s+the\s+|\s*,|\s+(?:and|then|press)\b|$)", g, re.I)
+    if tm and not _looks_like_ui_noise(tm.group(1)):
+        return tm.group(1).strip()
+
+    # Handle "search [for] <query>" excluding UI words like bar/box/input/results
+    sm = re.search(
+        r"\bsearch\s+(?:for\s+)?(?!bar\b|box\b|input\b|field\b|results\b|the\s+search\b)(.+?)(?:\s+(?:and|then)\s+(?:play|click|open)\b|\s+in\s+(?:spotify|youtube|brave|chrome|safari)\b|,|$)",
         g,
         re.I,
     )
-    if m:
-        query = m.group(1)
-    else:
-        m2 = re.search(r"\bplay\s+(.+?)(?:\s+(?:in|on)\s+spotify\b|$)", g, re.I)
-        if m2 and m2.group(1).strip().lower() not in (
-            "music", "song", "songs", "the song", "first", "the first music", "the first result", "it"
-        ):
-            query = m2.group(1)
-    query = re.sub(r"^[\"'`]+|[\"'`.,!?]+$", "", query).strip()
-    if not query or len(query) < 2:
-        return None
-    uri = f"spotify:search:{urllib.parse.quote(query)}"
+    if sm and not _looks_like_ui_noise(sm.group(1)):
+        return sm.group(1).strip()
+    return ""
+
+
+def _extract_clean_search_query(goal: str, app_name: str = "") -> str:
+    """Use the LLM (with safe fallback) to extract ONLY the clean search query from a UI goal."""
+    from .. import llm
+
+    g = re.sub(r"\s+", " ", (goal or "")).strip()
+    if not g:
+        return ""
+    if not re.search(r"\b(?:search|find|type|play)\b", g, re.I):
+        return ""
+
+    sys_msg = (
+        "Extract ONLY the clean search query from the user's goal.\n"
+        'Output ONLY valid JSON: {"query": "..."}\n'
+        "Never include UI instructions or words like 'search bar', 'search box', 'input field', "
+        "'click', 'type', 'press enter', 'results for', 'first song', or any JSON/code. "
+        'If there is no specific search query, return {"query": ""}.'
+    )
+    user_msg = f"App: {app_name or 'active'}\nGoal: {g}"
     try:
-        subprocess.run(["open", uri], capture_output=True, text=True, timeout=4)
-        time.sleep(0.8)
-        return query
+        res = llm.chat_json(
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+        )
+        if isinstance(res, dict) and res.get("query") is not None:
+            q_ai = _sanitize_typed_text(res.get("query", ""))
+            return "" if _looks_like_ui_noise(q_ai) else q_ai
     except Exception:
-        return None
+        pass
+
+    return _sanitize_typed_text(_regex_fallback_query(g))
 
 
 _ROLE_CODES = {
@@ -641,11 +809,20 @@ _ROLE_CODES = {
     "AXCheckBox": "chk",
     "AXPopUpButton": "menu",
     "AXMenuItem": "menu",
+    "btn": "btn",
+    "link": "link",
+    "input": "input",
+    "search": "search",
+    "tab": "tab",
+    "chk": "chk",
+    "menu": "menu",
+    "ui": "ui",
 }
 
 
 def _build_ui_elements(ui: dict, max_items: int = 55) -> tuple[list[dict], dict[int, tuple[int, int]]]:
     """Build a compact numbered element list [{id, r, t}] plus an id -> (x, y) lookup map."""
+    effective_max = max(max_items, 80) if ui.get("source") == "dom" else max_items
     compact_els: list[dict] = []
     id_map: dict[int, tuple[int, int]] = {}
     coords: list[tuple[int, int]] = []
@@ -672,11 +849,11 @@ def _build_ui_elements(ui: dict, max_items: int = 55) -> tuple[list[dict], dict[
         coords.append((x, y))
 
     for el in ui.get("elements", []):
-        if len(compact_els) >= max_items:
+        if len(compact_els) >= effective_max:
             break
         role = str(el.get("role", ""))
         label = re.sub(r"\s+", " ", str(el.get("label", ""))).strip()
-        if not label and role not in ("AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"):
+        if not label and role not in ("input", "search", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"):
             continue
         try:
             x, y = int(el["x"]), int(el["y"])
@@ -687,7 +864,7 @@ def _build_ui_elements(ui: dict, max_items: int = 55) -> tuple[list[dict], dict[
         _add(_ROLE_CODES.get(role, "ui"), label, x, y)
 
     for ic in ui.get("icons", []):
-        if len(compact_els) >= max_items:
+        if len(compact_els) >= effective_max:
             break
         label = re.sub(r"\s+", " ", str(ic.get("label", ""))).strip() or "icon"
         try:
@@ -701,7 +878,7 @@ def _build_ui_elements(ui: dict, max_items: int = 55) -> tuple[list[dict], dict[
         _add("icon", label, x, y)
 
     for ocr in ui.get("ocr_text", []):
-        if len(compact_els) >= max_items:
+        if len(compact_els) >= effective_max:
             break
         txt = re.sub(r"\s+", " ", str(ocr.get("text", ""))).strip()
         if len(txt) < 2:
@@ -719,14 +896,26 @@ def _build_ui_elements(ui: dict, max_items: int = 55) -> tuple[list[dict], dict[
     return compact_els, id_map
 
 
-def _resolve_id_actions(raw_actions: list[dict], id_map: dict[int, tuple[int, int]]) -> list[dict]:
+def _resolve_id_actions(
+    raw_actions: list[dict],
+    id_map: dict[int, tuple[int, int]],
+    fallback_query: str = "",
+) -> list[dict]:
     """Translate compact numbered-JSON decision ops into executable exec_actions dicts."""
     resolved: list[dict] = []
     for a in raw_actions:
         if not isinstance(a, dict):
             continue
         if "type" in a:
-            resolved.append(a)
+            item = dict(a)
+            if item.get("type") in ("type", "type_at"):
+                cleaned = _sanitize_typed_text(item.get("text", ""), fallback=fallback_query)
+                if not cleaned:
+                    continue
+                item["text"] = cleaned
+                if item.get("type") == "type_at" and "clear" not in item:
+                    item["clear"] = True
+            resolved.append(item)
             continue
         op = str(a.get("op", "")).strip().lower()
         target_id = a.get("id")
@@ -751,10 +940,12 @@ def _resolve_id_actions(raw_actions: list[dict], id_map: dict[int, tuple[int, in
                     act["right"] = True
                 resolved.append(act)
         elif op == "type":
-            txt = str(a.get("text", ""))
+            txt = _sanitize_typed_text(a.get("text", ""), fallback=fallback_query)
+            if not txt:
+                continue
             enter = bool(a.get("enter", True))
             if pt:
-                resolved.append({"type": "type_at", "x": pt[0], "y": pt[1], "text": txt, "press_enter": enter})
+                resolved.append({"type": "type_at", "x": pt[0], "y": pt[1], "text": txt, "press_enter": enter, "clear": True})
             else:
                 resolved.append({"type": "type", "text": txt})
                 if enter:
@@ -768,11 +959,6 @@ def _resolve_id_actions(raw_actions: list[dict], id_map: dict[int, tuple[int, in
         elif op == "wait":
             resolved.append({"type": "wait", "seconds": float(a.get("sec", a.get("seconds", 0.5)))})
     return resolved
-
-
-def _spotify_is_playing() -> bool:
-    """Return True if Spotify Desktop reports active playback."""
-    return _sh("osascript", "-e", 'tell application "Spotify" to get player state', timeout=2.0).lower() == "playing"
 
 
 def _browser_mentioned(text: str) -> str:
@@ -792,7 +978,7 @@ def _browser_mentioned(text: str) -> str:
 
 
 @tool(
-    "Universal autonomous UI automation for ANY app or website: opens target_app_or_url (if provided), inspects interactive Accessibility elements + OCR as concise numbered JSON (no slow local vision calls), decides exact ID-based actions quickly, executes directly, and repeats until complete.",
+    "Universal autonomous UI automation for ANY app or website: opens target_app_or_url (if provided), inspects browser DOM directly (no screenshot/OCR) or native Accessibility elements + OCR as concise numbered JSON, decides exact ID-based actions quickly, executes directly, and repeats until complete.",
     {
         "goal": "Exact user goal to accomplish inside the active app or website",
         "target_app_or_url": "Optional app name or URL to open first",
@@ -805,9 +991,17 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
     from .system import _active_browser, _preferred_browser, _wait_for_front_app, open_app
     from .web import open_in_browser
 
+    if is_ui_cancelled():
+        return "Stopped by user."
+
     history: list[str] = []
     raw_target = (target_app_or_url or "").strip()
     target_app = ""
+    cached_query = ""
+    _generic_browsers = {
+        "browser", "web browser", "the browser", "my browser",
+        "default browser", "active browser", "current browser", "new tab", "tab",
+    }
     if raw_target:
         low_t = raw_target.lower()
         is_url = bool(re.match(r"^(https?://|www\.)", low_t) or re.match(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/.*)?$", low_t))
@@ -817,43 +1011,51 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             if browser:
                 _wait_for_front_app(browser, timeout=4.0)
                 target_app = browser
-            time.sleep(0.6)
+            if _interruptible_sleep(0.6):
+                return "Stopped by user."
+        elif low_t in _generic_browsers:
+            browser = _browser_mentioned(goal) or _active_browser() or _preferred_browser() or "Safari"
+            open_app(browser)
+            _wait_for_front_app(browser, timeout=4.0)
+            target_app = browser
+            if _interruptible_sleep(0.35):
+                return "Stopped by user."
         else:
             open_app(raw_target)
             _wait_for_front_app(raw_target, timeout=4.0)
             target_app = raw_target
-            jumped_query = _try_spotify_search_uri(target_app, goal)
-            if jumped_query:
-                history.append(f"Step 0: Opened Spotify search results for '{jumped_query}' directly")
-            else:
-                time.sleep(0.35)
+            if _interruptible_sleep(0.4):
+                return "Stopped by user."
 
     steps = max(1, min(int(max_steps), 8))
     last_app = ""
 
     decision_sys_msg = (
-        "macOS UI decision engine. Input JSON has els: [{id, r, t}].\n"
+        "Universal macOS UI decision engine (works for any desktop app or website). Input JSON has els: [{id, r, t}].\n"
         'Output ONLY valid JSON: {"done": false, "r": "short reason", "a": [...]}\n'
         "Ops:\n"
-        '- {"op":"click","id":N} (single click Play buttons/tabs/filters)\n'
-        '- {"op":"dblclick","id":N} (double-click to play a song/track row directly)\n'
+        '- {"op":"click","id":N} (click buttons, links, tabs, filters, Play/Submit icons)\n'
+        '- {"op":"dblclick","id":N} (double-click to open/play a list item, file, or media row)\n'
         '- {"op":"rclick","id":N} (right-click)\n'
-        '- {"op":"type","id":N,"text":"query","enter":true} (click input, type, Enter)\n'
+        '- {"op":"type","id":N,"text":"clean query","enter":true} (click input, clear, type plain text, Enter)\n'
         '- {"op":"hotkey","keys":["command","k"]} | {"op":"press","key":"enter"}\n'
         '- {"op":"scroll","amount":-8} | {"op":"wait","sec":0.5}\n'
-        "Rules: 1) If an element labeled 'Play button' is in els and the goal asks to play music/media, "
-        'IMMEDIATELY emit {"op":"click","id":N} on that Play button! '
-        "2) NEVER click or dblclick the search bar (r=='search' or the top search query box) once search results are already shown. "
-        "3) Set done=true ONLY when playback has started or the goal is clearly completed. 4) Emit 1-2 ops per step."
+        "Rules:\n"
+        "1) For any search/input op, put ONLY the clean plain-text query or text in 'text' — never UI instructions or JSON.\n"
+        "2) If a search bar is not visible in an app, try a universal shortcut (e.g. ['command','k'], ['command','f'], or ['command','l'] in browsers).\n"
+        "3) If the goal asks to open a new tab in a browser, emit {\"op\":\"hotkey\",\"keys\":[\"command\",\"t\"]} first, then type the query or URL.\n"
+        "4) NEVER click or re-type into a search bar once matching results are already displayed.\n"
+        "5) Set done=true ONLY when the live UI clearly shows the goal is completed. Emit 1-2 ops per step.\n"
+        "6) Once hist shows you already executed the final action of the goal (e.g. clicked Play, Submit, Send, or opened the target item) with no error, IMMEDIATELY set done=true and emit [] — NEVER wait repeatedly or click the same toggle button a second time."
     )
 
     vision_sys_msg = (
-        "You are a universal macOS UI automation planner controlling the Mac directly.\n"
+        "You are a universal macOS UI automation planner controlling ANY app or website directly.\n"
         "Look at the current UI screenshot and output ONLY valid JSON:\n"
         '{"done": true/false, "reason": "short explanation", "actions": [...]}\n\n'
         "Available action objects:\n"
         '- {"type": "click_xy", "x": 120, "y": 45, "double": false, "right": false}\n'
-        '- {"type": "type_at", "x": 120, "y": 45, "text": "query", "press_enter": true, "clear": false}\n'
+        '- {"type": "type_at", "x": 120, "y": 45, "text": "clean query", "press_enter": true, "clear": true}\n'
         '- {"type": "click_text", "text": "exact visible label", "double": false, "right": false}\n'
         '- {"type": "type", "text": "text to type"}\n'
         '- {"type": "press", "key": "enter|tab|esc|space|backspace|up|down|left|right"}\n'
@@ -862,16 +1064,21 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
         '- {"type": "wait", "seconds": 1.0}\n\n'
         "Rules:\n"
         "1. Set done=true ONLY when the live screen clearly shows the goal has already been completed.\n"
-        "2. NEVER spend a step only clicking a search box — ALWAYS use type_at(x, y, '<query>', press_enter=true).\n"
-        "3. On search results or a playlist page, click the green/visible Play button icon directly OR double-click (`double: true`) the first song row.\n"
-        "4. ALWAYS use the exact text/query from the Goal above."
+        "2. NEVER spend a step only clicking an input box — ALWAYS use type_at(x, y, '<clean query>', press_enter=true, clear=true).\n"
+        "3. Click action/play/submit buttons directly or double-click (`double: true`) list/media/file rows when opening or playing items.\n"
+        "4. Put ONLY clean plain text in 'text' — never UI instructions."
     )
 
     def _plan_via_decision(step_num: int, use_cloud: bool) -> tuple[dict | None, bool]:
         nonlocal last_app
+        if is_ui_cancelled():
+            return None, True
         ui = inspect_ui()
+        if is_ui_cancelled():
+            return None, True
         last_app = str(ui.get("front_app", ""))
         win_title = str(ui.get("window_title", ""))[:60]
+        src = str(ui.get("source", "ax_ocr"))
         compact_els, id_map = _build_ui_elements(ui)
         if not compact_els:
             return None, False
@@ -883,18 +1090,23 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             "hist": history[-3:],
             "els": compact_els,
         }
+        if ui.get("url"):
+            payload["url"] = str(ui["url"])[:120]
         plan = llm.chat_json(
             [{"role": "system", "content": decision_sys_msg}, {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
             prefer_cloud=use_cloud,
         )
-        if not plan:
+        if is_ui_cancelled() or not plan:
             return None, True
         raw_ops = plan.get("a") if isinstance(plan.get("a"), list) else plan.get("actions")
-        actions = _resolve_id_actions(raw_ops, id_map) if isinstance(raw_ops, list) else []
+        nonlocal cached_query
+        if isinstance(raw_ops, list) and any(isinstance(op, dict) and op.get("op") == "type" for op in raw_ops) and not cached_query:
+            cached_query = _extract_clean_search_query(goal, last_app or target_app)
+        actions = _resolve_id_actions(raw_ops, id_map, fallback_query=cached_query) if isinstance(raw_ops, list) else []
         reason = str(plan.get("r") or plan.get("reason") or "").strip()
         icon_preview = [e["t"] for e in compact_els if e["r"] == "icon"][:6]
         print(
-            f"[ui] step={step_num}/{steps} app={last_app} els={len(compact_els)} "
+            f"[ui] step={step_num}/{steps} app={last_app} src={src} els={len(compact_els)} "
             f"icons={icon_preview} -> {reason} | {actions}",
             file=sys.stderr,
         )
@@ -930,21 +1142,41 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             )
         return res
 
+    def _action_sig(act: dict) -> str | None:
+        t = act.get("type")
+        if t == "click_xy" and "x" in act and "y" in act:
+            return f"click:{round(int(act['x']) / 12)}:{round(int(act['y']) / 12)}:{bool(act.get('double'))}:{bool(act.get('right'))}"
+        if t == "type_at" and act.get("text") is not None:
+            return f"type:{str(act['text']).strip().lower()}"
+        return None
+
+    executed_sigs: set[str] = set()
+    real_actions_done = 0
     escalate_next = False
     for step in range(1, steps + 1):
+        if is_ui_cancelled():
+            return "Stopped by user."
         hist_txt = "\n".join(history[-4:]) or "(none yet)"
         use_cloud = escalate_next
         escalate_next = False
         plan: dict | None = None
 
         if use_cloud and llm.cloud_ready():
-            plan = _plan_via_vision(step, hist_txt, use_cloud)
-            if plan is None:
+            if browser_dom.resolve_dom_browser(last_app) is not None:
                 plan, _ = _plan_via_decision(step, use_cloud)
+                if plan is None and not is_ui_cancelled():
+                    plan = _plan_via_vision(step, hist_txt, use_cloud)
+            else:
+                plan = _plan_via_vision(step, hist_txt, use_cloud)
+                if plan is None and not is_ui_cancelled():
+                    plan, _ = _plan_via_decision(step, use_cloud)
         else:
             plan, has_els = _plan_via_decision(step, use_cloud)
-            if plan is None and not has_els:
+            if plan is None and not has_els and not is_ui_cancelled():
                 plan = _plan_via_vision(step, hist_txt, use_cloud)
+
+        if is_ui_cancelled():
+            return "Stopped by user."
 
         if not plan:
             history.append(f"Step {step}: planner returned no JSON")
@@ -952,16 +1184,7 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             continue
 
         reason = str(plan.get("reason", "")).strip()
-        wants_spotify_play = "play" in (goal or "").lower() and (
-            last_app == "spotify" or (target_app and "spotify" in target_app.lower())
-        )
         if plan.get("done"):
-            if wants_spotify_play and not _spotify_is_playing():
-                history.append(
-                    f"Step {step}: Spotify player state is still paused; click the Play button or double-click a song row"
-                )
-                escalate_next = True
-                continue
             return f"Completed in {last_app}: {reason or goal}"
 
         raw_actions = plan.get("actions") if isinstance(plan.get("actions"), list) else []
@@ -971,22 +1194,42 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             escalate_next = True
             continue
 
+        if real_actions_done > 0 and all(a.get("type") == "wait" for a in actions):
+            return f"Completed in {last_app}: {reason or goal}"
+
+        if real_actions_done > 0 and all(a.get("type") == "click_xy" for a in actions):
+            sigs = [_action_sig(a) for a in actions]
+            if sigs and all(s and s in executed_sigs for s in sigs):
+                return f"Completed in {last_app}: {reason or goal}"
+
         if target_app:
             cur_front = front_app()
             t_low = target_app.replace(".app", "").lower()
             if t_low not in cur_front:
                 open_app(target_app)
                 _wait_for_front_app(target_app, timeout=2.0)
-                time.sleep(0.25)
+                if _interruptible_sleep(0.25):
+                    return "Stopped by user."
                 last_app = front_app()
 
+        if is_ui_cancelled():
+            return "Stopped by user."
+
         act_res = exec_actions(actions)
+        if act_res.get("cancelled") or is_ui_cancelled():
+            return "Stopped by user."
         if act_res.get("problem"):
             escalate_next = True
+        else:
+            for a in actions:
+                if a.get("type") != "wait":
+                    real_actions_done += 1
+                sig = _action_sig(a)
+                if sig:
+                    executed_sigs.add(sig)
         summary = act_res.get("problem") or act_res.get("reply") or "ok"
         history.append(f"Step {step}: {reason} -> {summary}")
-        time.sleep(0.35)
-        if wants_spotify_play and _spotify_is_playing():
-            return "Completed in spotify: Playing requested music."
+        if _interruptible_sleep(0.35):
+            return "Stopped by user."
 
     return f"Finished {steps} UI automation steps in {last_app}. History: " + " | ".join(history)

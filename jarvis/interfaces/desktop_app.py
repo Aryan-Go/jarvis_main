@@ -1,18 +1,21 @@
-"""Jarvis desktop app — a proper macOS window (Dock icon, Cmd+Tab, chat transcript).
+"""Jarvis desktop app — a proper macOS window (Dock icon, Cmd+Tab, chat transcript, sessions & memory).
 
-Built the way most Python AI-assistant desktop apps are built: a native WebKit
-window via pywebview, with an HTML/CSS/JS front-end and a Python bridge (js_api).
-The existing voice worker keeps running in the background and streams its
-state + transcript into the window.
+Built with a native WebKit window via pywebview, an HTML/CSS/JS front-end, and a
+Python bridge (js_api). The background voice worker streams its live state,
+latency-accurate microphone status, and transcript into the window.
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
+import subprocess
 import threading
 from pathlib import Path
 
 import webview
 
+from .. import memory
 from ..agent import Agent
 from ..config import Config
 from ..tools import productivity
@@ -30,54 +33,197 @@ class Bridge:
         self._c = controller
         self._agent = agent
         self._app = app
+        self._run_seq = 0
+        self._run_seq_lock = threading.Lock()
+
+    def _next_run_seq(self) -> int:
+        with self._run_seq_lock:
+            self._run_seq += 1
+            return self._run_seq
 
     def get_info(self) -> dict:
-        return {"name": Config.ASSISTANT_NAME, "user": Config.USER_NAME,
-                "state": self._c.state, "status": self._c.status_text}
+        sessions = memory.list_sessions()
+        return {
+            "name": Config.ASSISTANT_NAME,
+            "user": Config.USER_NAME,
+            "state": self._c.state,
+            "status": self._c.status_text,
+            "current_session_id": self._agent.session_id,
+            "sessions": sessions,
+            "messages": memory.get_session_messages(self._agent.session_id),
+            "memories": memory.all_facts_detailed(),
+        }
 
     def send_text(self, text: str, speak: bool = True) -> None:
         text = (text or "").strip()
         if not text:
             return
-        threading.Thread(target=self._run_typed, args=(text, speak), daemon=True).start()
+        my_seq = self._next_run_seq()
+        self._agent.cancel()
+        tts.stop()
+        threading.Thread(target=self._run_typed, args=(text, speak, my_seq), daemon=True).start()
 
-    def _run_typed(self, text: str, speak: bool) -> None:
+    def _run_typed(self, text: str, speak: bool, run_seq: int) -> None:
         self._c.emit_message("user", text)
         self._app.set_busy(True)
         self._c.set_thinking("🧠 Thinking...")
         cancelled = False
+        last_ran_tools = False
+        last_failed = False
+        answer = ""
         try:
             with self._c.agent_lock:
+                if run_seq != self._run_seq:
+                    return
                 answer = self._agent.run(text)
-            cancelled = self._agent.is_cancelled()
-            if cancelled:
-                self._agent.clear_cancel()
+                cancelled = self._agent.last_cancelled
+                last_ran_tools = self._agent.last_ran_tools
+                last_failed = self._agent.last_failed
         except Exception as e:  # noqa: BLE001
             answer = f"Sorry, something went wrong: {e}"
+        if run_seq != self._run_seq:
+            return
         if not cancelled:
             self._c.emit_message("assistant", answer)
-            if speak and (not self._agent.last_ran_tools or self._agent.last_failed):
+            if speak and (not last_ran_tools or last_failed):
                 self._c.set_speaking("🔊 Speaking...")
                 tts.speak(answer)
         self._app.set_busy(False)
+        self._app.refresh_sessions()
         if not self._c.is_paused() and not self._c.is_stopped():
-            self._c.set_listening("🎙️ Listening...")
+            self._c.set_opening_mic("⏳ Opening mic...")
+        elif self._c.is_paused():
+            self._app._js("setState", VoiceController.STATE_PAUSED, "🎙️ Mic Off")
 
-    def stop_and_listen(self) -> None:
+    def toggle_mic(self) -> dict:
+        self._c.toggle_pause()
+        return {"state": self._c.state, "status": self._c.status_text}
+
+    def toggle_pause(self) -> dict:
+        return self.toggle_mic()
+
+    def stop_command(self) -> dict:
+        self._next_run_seq()
+        self._agent.cancel()
+        tts.stop()
+        self._app.set_busy(False)
+        self._c.emit_message("system", "Command stopped.")
+        if self._c.is_paused():
+            self._app._js("setState", VoiceController.STATE_PAUSED, "🎙️ Mic Off")
+        elif not self._c.is_stopped():
+            self._c.set_opening_mic("⏳ Opening mic...")
+        return {"state": self._c.state, "status": self._c.status_text}
+
+    def stop_and_listen(self) -> dict:
+        self._next_run_seq()
         self._agent.cancel()
         tts.stop()
         self._app.set_busy(False)
         self._c.emit_message("system", "Stopped — listening for your next command.")
         self._c.resume()
+        return {"state": self._c.state, "status": self._c.status_text}
 
     def listen_now(self) -> None:
         self._c.resume()
 
-    def toggle_pause(self) -> None:
-        self._c.toggle_pause()
-
-    def stop_speaking(self) -> None:
+    def stop_speaking(self) -> dict:
         tts.stop()
+        if self._c.state == VoiceController.STATE_SPEAKING:
+            if self._c.is_paused():
+                self._c.pause()
+            elif not self._c.is_stopped():
+                self._c.set_listening("🎙️ Mic live — Speak now")
+        return {"state": self._c.state, "status": self._c.status_text}
+
+    # ---- Sessions -----------------------------------------------------
+    def list_sessions(self) -> list[dict]:
+        return memory.list_sessions()
+
+    def create_session(self) -> dict:
+        sess = memory.create_session("New Chat")
+        self._agent.load_session(sess["id"])
+        return {
+            "current_session_id": sess["id"],
+            "sessions": memory.list_sessions(),
+            "messages": [],
+        }
+
+    def select_session(self, session_id: str) -> dict:
+        sid = (session_id or "").strip()
+        if not sid:
+            return self.get_info()
+        self._agent.load_session(sid)
+        return {
+            "current_session_id": sid,
+            "sessions": memory.list_sessions(),
+            "messages": memory.get_session_messages(sid),
+        }
+
+    def delete_session(self, session_id: str) -> dict:
+        sid = (session_id or "").strip()
+        if sid:
+            memory.delete_session(sid)
+        sessions = memory.list_sessions()
+        if not sessions:
+            created = memory.create_session("New Chat")
+            sessions = [created]
+        next_id = self._agent.session_id
+        if next_id == sid or not any(s["id"] == next_id for s in sessions):
+            next_id = sessions[0]["id"]
+        self._agent.load_session(next_id)
+        return {
+            "current_session_id": next_id,
+            "sessions": memory.list_sessions(),
+            "messages": memory.get_session_messages(next_id),
+        }
+
+    # ---- Long-term Memory ---------------------------------------------
+    def list_memories(self) -> list[dict]:
+        return memory.all_facts_detailed()
+
+    def add_memory(self, key: str, value: str) -> list[dict]:
+        k = (key or "").strip()
+        v = (value or "").strip()
+        if k and v:
+            memory.remember(k, v)
+        return memory.all_facts_detailed()
+
+    def delete_memory(self, key: str) -> list[dict]:
+        k = (key or "").strip()
+        if k:
+            memory.forget(k)
+        return memory.all_facts_detailed()
+
+    # ---- Attachments (PDFs / Images / Docs) ---------------------------
+    def open_file(self, path: str) -> str:
+        p = Path(os.path.expandvars((path or "").strip())).expanduser()
+        if not p.exists():
+            return f"File not found: {p}"
+        subprocess.run(["open", str(p)], check=False)
+        return f"Opened {p}"
+
+    def read_image_data_url(self, path: str) -> str:
+        p = Path(os.path.expandvars((path or "").strip())).expanduser()
+        if not p.is_file():
+            return ""
+        ext = p.suffix.lower()
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+        }
+        mime = mime_map.get(ext)
+        if not mime:
+            return ""
+        try:
+            if p.stat().st_size > 10 * 1024 * 1024:
+                return ""
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+        except Exception:
+            return ""
 
 
 class DesktopApp:
@@ -114,19 +260,49 @@ class DesktopApp:
     def set_busy(self, busy: bool) -> None:
         self._js("setBusy", busy)
 
+    def refresh_sessions(self) -> None:
+        self._js("setSessions", memory.list_sessions(), self.agent.session_id)
+
     def _on_agent_event(self, kind: str, data: dict) -> None:
-        if kind == "tool_call":
+        if kind == "plan" and data.get("steps"):
+            self._js("addMessage", "system", "Plan: " + " → ".join(data["steps"][:5]))
+        elif kind == "tool_call":
             self._js("addMessage", "tool", f"{data['name']}({data.get('summary', '')})")
 
     # ---- lifecycle ----------------------------------------------------
     def _on_loaded(self) -> None:
         self._flush()
 
+    def _on_controller_message(self, role: str, text: str) -> None:
+        self._js("addMessage", role, text)
+        if role in ("user", "assistant"):
+            self.refresh_sessions()
+
+    def _apply_mac_app_icon(self) -> None:
+        """Apply custom Jarvis icon in the macOS Dock even if launched directly via python main.py."""
+        try:
+            import AppKit
+
+            root = Path(__file__).resolve().parent.parent.parent
+            for cand in (root / "assets" / "app_icon.png", WEB_DIR / "icon.png"):
+                if cand.is_file():
+                    img = AppKit.NSImage.alloc().initWithContentsOfFile_(str(cand))
+                    if img is not None:
+                        AppKit.NSApplication.sharedApplication().setApplicationIconImage_(img)
+                    break
+        except Exception:
+            pass
+
     def _background(self) -> None:
+        self._apply_mac_app_icon()
         self.controller.subscribe(lambda s, t: self._js("setState", s, t))
-        self.controller.subscribe_messages(lambda r, t: self._js("addMessage", r, t))
-        productivity.on_timer_fire.append(lambda msg: (self.controller.emit_message("assistant", msg),
-                                                       tts.speak(f"{Config.USER_NAME}, {msg}")))
+        self.controller.subscribe_messages(self._on_controller_message)
+        productivity.on_timer_fire.append(
+            lambda msg: (
+                self.controller.emit_message("assistant", msg),
+                tts.speak(f"{Config.USER_NAME}, {msg}"),
+            )
+        )
         threading.Thread(target=_voice_worker, args=(self.agent, self.controller), daemon=True).start()
 
     def _stop(self) -> None:
@@ -143,10 +319,10 @@ class DesktopApp:
             Config.ASSISTANT_NAME,
             url=str(WEB_DIR / "index.html"),
             js_api=bridge,
-            width=460,
-            height=720,
-            min_size=(380, 520),
-            background_color="#0b0d12",
+            width=900,
+            height=700,
+            min_size=(680, 520),
+            background_color="#090b10",
             text_select=True,
         )
         self.window.events.loaded += self._on_loaded
