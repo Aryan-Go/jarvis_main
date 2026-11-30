@@ -10,7 +10,7 @@ import requests
 from ..config import Config
 from .mac import osascript
 from .registry import tool
-from .system import WEB_APP_URLS, _preferred_browser, open_app, resolve_app
+from .system import WEB_APP_URLS, _preferred_browser, open_app, resolve_app, resolve_native_app_for_url
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
 
@@ -33,15 +33,46 @@ def web_search(query: str, max_results: int = 6) -> str:
         except Exception:
             pass
     from ddgs import DDGS
+    results = []
     try:
         results = DDGS().text(query, max_results=limit + 3) or []
     except Exception:
-        return "No results found."
+        results = []
+    if not results and len((query or "").split()) > 6:
+        short_q = " ".join((query or "").split()[:6])
+        try:
+            results = DDGS().text(short_q, max_results=limit + 3) or []
+        except Exception:
+            results = []
     cleaned = [
         x for x in results
         if x.get("href") and not any(ad in str(x["href"]).lower() for ad in _AD_HOSTS)
     ][:limit]
-    return "\n".join(f"- {x.get('title', '')}\n  {x['href']}\n  {str(x.get('body', ''))[:220]}" for x in cleaned) or "No results found."
+    if cleaned:
+        return "\n".join(f"- {x.get('title', '')}\n  {x['href']}\n  {str(x.get('body', ''))[:220]}" for x in cleaned)
+    try:
+        from .. import llm
+        if llm.qa_ready():
+            reply = llm.chat(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Web search returned no direct results. Provide a concise factual answer with up to 4 "
+                            "well-known official https:// URLs relevant to the query."
+                        ),
+                    },
+                    {"role": "user", "content": query},
+                ],
+                tools=None,
+                use_qa=True,
+            )
+            txt = (getattr(reply, "content", "") or "").strip()
+            if txt:
+                return f"[Gemini fallback for '{query}']\n{txt}"
+    except Exception:
+        pass
+    return "No results found."
 
 
 @tool("Download a web page and return its readable text (to read articles, docs, etc.).",
@@ -100,6 +131,14 @@ def open_in_browser(url_or_query: str, browser: str = "") -> str:
         return open_app(raw)
 
     url = _normalize_browser_url(raw)
+    if not browser.strip() and is_url:
+        native = resolve_native_app_for_url(url)
+        if native:
+            open_app(native)
+            return (
+                f"Opened native Mac app '{native}' (installed on this Mac) instead of web URL {url}. "
+                f"Use ui_automate to complete any remaining steps inside {native}."
+            )
     app = _resolve_browser_app(browser)
     subprocess.run(["open"] + (["-a", app] if app else []) + [url])
     if app:

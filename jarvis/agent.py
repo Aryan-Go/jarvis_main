@@ -6,11 +6,12 @@ import json
 import re
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Callable
 import uuid
 
-from . import llm, memory, policy
+from . import learning, llm, memory, policy
 from .config import Config
 from .prompts import system_prompt
 from .tools import TOOLS, run_tool
@@ -106,26 +107,26 @@ _CORE_TOOLS = {
     "open_app", "focus_app", "app_search", "quit_app", "list_running_apps",
     "system_status", "volume", "music_control",
     "web_search", "open_in_browser", "get_weather", "set_timer", "create_reminder",
-    "remember_fact", "recall", "run_shell", "run_applescript", "show_notification", "check_local_capability",
+    "remember_fact", "recall", "run_shell", "run_applescript", "run_python", "show_notification", "check_local_capability",
     "ui_automate", "inspect_screen", "run_ui_actions", "verify_screen_state",
 }
 
 _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "email": ("email", "mail", "inbox", "unread", "gmail", "outlook", "reply", "subject"),
     "messaging": ("whatsapp", "imessage", "message", "text", "chat", "contact", "phone", "send to", "dm"),
-    "files": ("file", "folder", "directory", "desktop", "download", "document", "pdf", "create pdf", "export pdf", "save as pdf", "docx", "read", "write", "copy", "move", "delete", "trash", "search file", "generate image", "create image", "image", "diagram", "draw", "picture"),
+    "files": ("file", "folder", "directory", "desktop", "download", "document", "pdf", "create pdf", "export pdf", "save as pdf", "docx", "read", "write", "copy", "move", "delete", "trash", "search file", "generate image", "create image", "image", "diagram", "draw", "picture", "video", "animation", "clip", "reel", "storyboard", "mp4", "gif", "spreadsheet", "xlsx", "csv", "chart", "plot", "python", "script"),
     "computer": ("screen", "screenshot", "click", "type", "press", "key", "shortcut", "scroll", "mouse", "drag", "menu", "look", "see", "window", "button", "ocr", "permission"),
     "productivity": ("reminder", "calendar", "event", "schedule", "meeting", "note", "notes", "timer", "alarm", "briefing", "todo"),
     "media": ("music", "song", "track", "spotify", "play", "pause", "next", "previous", "resume", "album", "playlist", "artist", "youtube"),
     "web": ("weather", "news", "headline", "google", "web", "website", "url", "http", "link", "article", "youtube", "browser", "brave", "chrome", "safari"),
-    "system": ("app", "close", "quit", "battery", "cpu", "ram", "disk", "wifi", "wi-fi", "bluetooth", "dark mode", "brightness", "volume", "mute", "clipboard", "paste", "lock", "sleep", "restart", "shutdown", "trash", "installed", "running", "shell", "terminal", "command", "script"),
-    "memory": ("remember", "forget", "recall", "know about me", "my name", "my favorite", "preference", "fact"),
+    "system": ("app", "close", "quit", "battery", "cpu", "ram", "disk", "wifi", "wi-fi", "bluetooth", "dark mode", "brightness", "volume", "mute", "clipboard", "paste", "lock", "sleep", "restart", "shutdown", "trash", "installed", "running", "shell", "terminal", "command", "script", "vpn", "dns", "network", "settings", "setup", "set up", "install", "configure", "download"),
+    "memory": ("remember", "forget", "recall", "know about me", "my name", "my favorite", "preference", "fact", "learning", "stats", "trace"),
     "skills": ("skill", "playbook", "workflow", "routine", "repeat"),
 }
 
 
 _MINIMAL_OLLAMA_TOOLS = {
-    "open_app", "ui_automate", "open_in_browser", "open_urls_in_browser", "web_search", "remember_fact",
+    "open_app", "focus_app", "ui_automate", "open_in_browser", "open_urls_in_browser", "web_search", "remember_fact",
 }
 
 _FAILURE_SIGNALS = (
@@ -150,6 +151,7 @@ _ACTION_REQUEST_VERBS = (
     "type", "write", "send", "play", "pause", "search", "google", "scroll",
     "volume", "mute", "screenshot", "remind", "timer", "email", "message",
     "whatsapp", "create", "delete", "move", "verify", "check", "turn on", "turn off",
+    "set up", "setup", "install", "configure", "download", "connect", "run", "execute", "ping",
 )
 
 
@@ -213,6 +215,15 @@ _UI_ACTION_TOOLS = {
 _VERIFY_TOOLS = {
     "verify_screen_state", "inspect_screen", "read_screen_text", "look_at_screen",
 }
+
+_FILE_GEN_TOOLS = {
+    "create_pdf", "generate_image", "search_images", "generate_video", "run_python", "write_file",
+}
+
+_MEDIA_FILE_PATH_RE = re.compile(
+    r"(?:/Users/|~/)[^\s\"'`<>|]+?\.(?:pdf|png|jpe?g|gif|webp|mp4|mov|webm|docx|xlsx|csv)",
+    re.I,
+)
 
 
 def _plan_calls_via_json(
@@ -282,13 +293,22 @@ _ACTION_HINTS = (
 )
 
 
+def _kw_matches(kw: str, low: str) -> bool:
+    pat = r"\b" + re.escape(kw) + (r"\b" if len(kw) <= 4 else "")
+    return bool(re.search(pat, low))
+
+
+def _match_categories(low: str) -> list[str]:
+    return [
+        cat for cat, kws in _CATEGORY_KEYWORDS.items()
+        if any(_kw_matches(kw, low) for kw in kws)
+    ]
+
+
 def _select_tool_specs(user_text: str, extra_categories: set[str] | None = None) -> list[dict]:
     """Select an optimal tool subset: none for pure Q&A, compact for Ollama/Groq (prevents TPM limits), full for other cloud."""
     low = (user_text or "").strip().lower()
-    matched_cats = [
-        cat for cat, kws in _CATEGORY_KEYWORDS.items()
-        if any(re.search(r"\b" + re.escape(kw), low) for kw in kws)
-    ]
+    matched_cats = _match_categories(low)
     if extra_categories:
         for cat in extra_categories:
             if cat in _CATEGORY_KEYWORDS and cat not in matched_cats:
@@ -323,10 +343,7 @@ def _needs_pre_plan(user_text: str, active_tools: list[dict], use_qa_model: bool
     low = (user_text or "").strip().lower()
     if _CONDITIONAL_RE.search(low):
         return True
-    matched_cats = {
-        cat for cat, kws in _CATEGORY_KEYWORDS.items()
-        if any(re.search(r"\b" + re.escape(kw), low) for kw in kws)
-    }
+    matched_cats = set(_match_categories(low))
     return len(matched_cats) >= 2
 
 
@@ -348,6 +365,7 @@ def _plan_task_with_ai(user_text: str) -> dict | None:
     try:
         res = llm.chat_json(
             [{"role": "system", "content": sys_msg}, {"role": "user", "content": (user_text or "").strip()}],
+            prefer_cloud=True,
         )
     except Exception:
         return None
@@ -380,15 +398,22 @@ def _plan_task_with_ai(user_text: str) -> dict | None:
     return {"steps": steps, "categories": categories, "search_queries": queries}
 
 
-_QA_OUTPUT_HINTS = ("pdf", "image", "diagram", "picture", "draw", "chart", "illustration")
+_QA_OUTPUT_HINTS = ("pdf", "image", "diagram", "picture", "draw", "chart", "illustration", "planner", "roadmap", "report", "video", "animation", "clip", "reel", "storyboard", "mp4", "gif")
 _NON_QA_CATS = {"email", "messaging", "computer", "productivity", "media", "web", "system"}
+_NON_QA_ACTION_RE = re.compile(
+    r"\b(?:open|launch|focus|quit|close|spotify|brave|chrome|safari|arc|whatsapp|imessage|"
+    r"email|gmail|outlook|volume|brightness|click|type|press|play|terminal|shell|run|"
+    r"battery|cpu|ram|disk|wifi|wi-fi|vpn|dns|bluetooth|folder|finder|excel|notes|reminder|timer|"
+    r"calendar|new\s+tab|in\s+browser|on\s+browser|set\s*up|setup|install|configure)\b",
+    re.I,
+)
 
 _RESEARCH_INTENT_RE = re.compile(
     r"\b(?:learn about|find about|find out|research|recommend|resources?|tutorials?|courses?|websites?|sites?|guide|explain|compare|what is|what are|how to|best\s+\w+|top\s+\w+)\b",
     re.I,
 )
 _COMPUTER_EXEC_RE = re.compile(
-    r"\b(?:open|new tab|tab|browser|brave|chrome|safari|click|type|play|save|write|create|pdf|image|notes?|reminder|timer|send|email|whatsapp|imessage|volume|brightness|folder|file|app|spotify|youtube)\b",
+    r"\b(?:open|new tab|tab|browser|brave|chrome|safari|click|type|play|save|write|create|pdf|image|notes?|reminder|timer|send|email|whatsapp|imessage|volume|brightness|folder|file|app|spotify|youtube|set\s*up|setup|install|uninstall|configure|config|download|enable|disable|connect|disconnect|settings|terminal|shell|run|execute|ping|excel|spreadsheet|sheet)\b",
     re.I,
 )
 _LIVE_DATA_ONLY_RE = re.compile(
@@ -416,14 +441,19 @@ def _needs_gemini_research(user_text: str, use_qa_model: bool) -> bool:
 
 
 def _research_with_gemini(user_text: str) -> dict | None:
-    """Use Gemini (Q&A/research brain) to gather summary, key notes, and clean URLs before Groq executes."""
+    """Use Gemini (thinking/research brain) to gather info, URLs, target queries & multi-app steps for Groq."""
+    from .tools import ui_controller
+
     sys_msg = (
-        "You are Jarvis's research & knowledge brain. The user wants information/resources before executing "
-        "actions on their Mac.\n"
-        'Output ONLY valid JSON: {"summary": "2-4 concise sentences", "urls": ["https://..."], "notes": "key points"}\n'
+        "You are Jarvis's thinking & research brain. The user wants information/research AND macOS actions "
+        "(which may switch across multiple browsers and desktop apps).\n"
+        'Output ONLY valid JSON: {"summary": "2-3 concise sentences", "urls": ["https://..."], '
+        '"steps": ["step 1", "step 2"], "target_queries": ["clean item or playlist name"], "notes": "key points"}\n'
         "Rules:\n"
-        "1) Provide up to 5 accurate, well-known official/reputable https:// URLs relevant to the request.\n"
-        "2) Keep summary and notes concise and factual."
+        "1) Break down ALL steps across browsers AND/OR desktop apps in order (e.g. if user wants to find a study playlist "
+        "and play it on Spotify, put the exact playlist name in target_queries and put open Spotify -> search -> play in steps).\n"
+        "2) Provide up to 5 accurate, reputable https:// URLs only if websites/links are helpful or requested.\n"
+        "3) Keep target_queries strictly clean plain-text names (never UI words)."
     )
     try:
         reply = llm.chat(
@@ -447,23 +477,27 @@ def _research_with_gemini(user_text: str) -> dict | None:
             urls.append(us)
         if len(urls) >= 5:
             break
-    if not summary and not urls and not notes:
+    raw_steps = parsed.get("steps") if isinstance(parsed.get("steps"), list) else []
+    steps = [re.sub(r"\s+", " ", str(s)).strip()[:140] for s in raw_steps if str(s).strip()][:6]
+    raw_tq = parsed.get("target_queries") if isinstance(parsed.get("target_queries"), list) else []
+    target_queries: list[str] = []
+    for q in raw_tq:
+        cleaned = ui_controller._sanitize_typed_text(q)
+        if cleaned and not ui_controller._looks_like_ui_noise(cleaned):
+            target_queries.append(cleaned)
+    if not summary and not urls and not notes and not steps:
         return None
-    return {"summary": summary, "urls": urls, "notes": notes}
+    return {"summary": summary, "urls": urls, "steps": steps, "target_queries": target_queries, "notes": notes}
 
 
 def _should_use_qa_model(user_text: str, active_tools: list[dict]) -> bool:
-    """Route normal Q&A (and Q&A requests producing PDF/image outputs) to the dedicated Q&A model."""
+    """Route normal Q&A and research + PDF/image/video generation requests directly to Gemini."""
     if not active_tools or _is_pure_gemini_research(user_text):
         return True
     low = (user_text or "").strip().lower()
     if not any(re.search(r"\b" + re.escape(k) + r"\b", low) for k in _QA_OUTPUT_HINTS):
         return False
-    matched_cats = {
-        cat for cat, kws in _CATEGORY_KEYWORDS.items()
-        if any(re.search(r"\b" + re.escape(kw), low) for kw in kws)
-    }
-    return not bool(matched_cats & _NON_QA_CATS)
+    return not bool(_NON_QA_ACTION_RE.search(low))
 
 
 def _truncate_tool_result(result: str) -> str:
@@ -554,6 +588,33 @@ def _wrong_shortcut_for_app_task(
     return None
 
 
+def _has_unfinished_app_step(user_text: str, executed_tool_names: list[str]) -> bool:
+    """Return True when only setup/browser-open tools ran on a multi-step command that still requires app/task action."""
+    if not executed_tool_names:
+        return False
+    action_done = {
+        "ui_automate", "app_search", "run_ui_actions",
+        "run_python", "run_shell", "write_file", "create_pdf", "generate_image",
+    }
+    if any(t in action_done for t in executed_tool_names):
+        return False
+    setup_only = {"open_app", "check_local_capability", "open_in_browser", "open_urls_in_browser", "web_search"}
+    executed_set = set(executed_tool_names)
+    if not executed_set <= setup_only:
+        return False
+    if not _is_multi_step_command(user_text):
+        return False
+    if executed_set <= {"open_app", "check_local_capability"}:
+        return True
+    low = (user_text or "").lower()
+    return bool(
+        re.search(
+            r"\b(?:play|click|type|send|create|write|save|run|set\s*up|setup|install|configure|spotify|notes|excel|terminal|whatsapp|imessage|finder|settings)\b",
+            low,
+        )
+    )
+
+
 class Agent:
     def __init__(self, channel: str = "cli", confirm: ConfirmFn | None = None, on_event: EventFn | None = None,
                  history_turns: int = 20, session_id: str | None = None):
@@ -621,6 +682,7 @@ class Agent:
             self.messages = self.messages[user_idx[-self.history_turns]:]
 
     def run(self, user_text: str) -> str:
+        t_start = time.monotonic()
         self.clear_cancel()
         self.last_ran_tools = False
         self.last_failed = False
@@ -645,37 +707,99 @@ class Agent:
                 return fast
             active_tools = _select_tool_specs(user_text)
             use_qa_model = _should_use_qa_model(user_text, active_tools)
-            if use_qa_model and _is_pure_gemini_research(user_text):
-                active_tools = []
+            if use_qa_model:
+                low_ut = (user_text or "").lower()
+                if any(re.search(r"\b" + re.escape(k) + r"\b", low_ut) for k in _QA_OUTPUT_HINTS):
+                    qa_gen_names = ("create_pdf", "ask_mcq", "generate_image", "search_images", "generate_video", "write_file", "web_search")
+                    filtered_qa = [
+                        t for t in active_tools
+                        if t.get("function", {}).get("name") in qa_gen_names
+                    ]
+                    seen_qa = {t.get("function", {}).get("name") for t in filtered_qa}
+                    for gname in qa_gen_names:
+                        if gname in TOOLS and gname not in seen_qa:
+                            filtered_qa.append(TOOLS[gname].openai_spec())
+                    active_tools = filtered_qa
+                elif _is_pure_gemini_research(user_text):
+                    active_tools = []
+            query_class = learning.classify_query(user_text, active_tools, use_qa_model)
+            candidates: list[tuple[str, str]] = []
+            if use_qa_model and llm.qa_ready():
+                candidates = [
+                    (Config.QA_LLM_PROVIDER, Config.QA_LLM_MODEL),
+                    (Config.QA_LLM_PROVIDER, Config.QA_LLM_FALLBACK_MODEL),
+                ]
+            elif Config.LLM_PROVIDER == "groq" and Config.GROQ_SECONDARY_MODEL:
+                candidates = [
+                    ("groq", Config.LLM_MODEL),
+                    ("groq", Config.GROQ_SECONDARY_MODEL),
+                ]
+            picked = learning.select_best_model(query_class, candidates)
+            preferred_model = picked[1] if picked else None
             plan_note = ""
             if _needs_gemini_research(user_text, use_qa_model) and not self._cancel.is_set():
                 research = _research_with_gemini(user_text)
                 if research and not self._cancel.is_set():
+                    from .tools.system import resolve_native_app_for_url
+
+                    user_wants_web = bool(
+                        re.search(
+                            r"\b(?:on\s+(?:the\s+)?web|in\s+(?:the\s+)?browser|web\s+app|brave|chrome|safari|arc|firefox|edge|new\s+tab|website|sites?|links?)\b",
+                            user_text,
+                            re.I,
+                        )
+                    )
+                    native_apps: list[str] = []
+                    filtered_urls: list[str] = []
+                    for u in research["urls"]:
+                        native = None if user_wants_web else resolve_native_app_for_url(u)
+                        if native:
+                            if native not in native_apps:
+                                native_apps.append(native)
+                        else:
+                            filtered_urls.append(u)
+                    research["urls"] = filtered_urls
+
+                    plan_steps = research.get("steps") or [
+                        f"Gemini researched topic ({len(research['urls'])} URLs)",
+                        "Groq executing all computer/app steps",
+                    ]
                     self.on_event(
                         "plan",
                         {
-                            "steps": [
-                                f"Gemini researched topic ({len(research['urls'])} URLs)",
-                                "Groq executing computer actions",
-                            ],
-                            "search_queries": [],
+                            "steps": plan_steps,
+                            "search_queries": research.get("target_queries", []),
                         },
                     )
                     parts = ["[Gemini Research Result]"]
                     if research["summary"]:
                         parts.append(f"Summary: {research['summary']}")
+                    if native_apps:
+                        parts.append(
+                            "[Installed Native Mac Apps]: " + ", ".join(native_apps)
+                            + " — these apps are installed on this Mac; open and automate them natively via "
+                            + "open_app + ui_automate instead of opening their web URLs."
+                        )
                     if research["urls"]:
                         parts.append("URLs:\n" + "\n".join(f"- {u}" for u in research["urls"]))
+                    if research.get("steps"):
+                        parts.append("[Execution Steps]\n" + "\n".join(f"- {s}" for s in research["steps"]))
+                    if research.get("target_queries"):
+                        parts.append("[Researched Queries/Targets]: " + ", ".join(research["target_queries"]))
+                    if research["notes"]:
+                        parts.append(f"Notes: {research['notes']}")
+                    if research["summary"] or research["urls"]:
                         active_tools = [
                             t for t in active_tools
                             if t.get("function", {}).get("name") != "web_search"
                         ]
-                    if research["notes"]:
-                        parts.append(f"Notes: {research['notes']}")
                     parts.append(
-                        "Gemini has already gathered the information and URLs above. "
-                        "Do NOT call web_search again — call open_urls_in_browser(urls=[...], browser=..., new_window=...) "
-                        "ONCE to open all URLs together in a single step."
+                        "Gemini has already researched and planned the task above. Execute EVERY step to completion — "
+                        "do NOT stop after only searching or opening a browser.\n"
+                        "You may freely switch between multiple browsers (open_urls_in_browser, open_in_browser, ui_automate) "
+                        "and desktop apps (open_app, focus_app, ui_automate, run_python) in any order.\n"
+                        "Only open URLs in a browser if the user asked for websites/tabs/links; if the user asked to act inside "
+                        "a desktop app (e.g., Spotify, Notes, Terminal), take the researched target/query and complete the action inside that app!"
                     )
                     plan_note = "\n\n" + "\n".join(parts)
             elif _needs_pre_plan(user_text, active_tools, use_qa_model) and not self._cancel.is_set():
@@ -696,6 +820,7 @@ class Agent:
             seen_calls: dict[tuple[str, str], int] = {}
             tools_executed = 0
             executed_tool_names: list[str] = []
+            created_files: list[str] = []
             did_ui_action = False
             verified_ui = False
             nudges = 0
@@ -703,16 +828,18 @@ class Agent:
             last_failure_text = ""
             recovery_nudges = 0
             final = ""
-            use_compact = Config.LLM_PROVIDER in ("groq", "ollama") or llm.will_use_ollama()
+            steps_taken = 0
+            use_compact = Config.LLM_PROVIDER in ("groq", "ollama", "mlx") or llm.will_use_ollama()
             for _ in range(Config.MAX_AGENT_STEPS):
                 if self._cancel.is_set():
                     final = "Stopped."
                     break
+                steps_taken += 1
                 msgs = _compact_messages_for_budget(
-                    [{"role": "system", "content": system_prompt(self.channel, compact=use_compact) + plan_note}] + self.messages,
+                    [{"role": "system", "content": system_prompt(self.channel, compact=use_compact, user_query=user_text) + plan_note}] + self.messages,
                     max_chars=_budget_chars(),
                 )
-                reply = llm.chat(msgs, active_tools, use_qa=use_qa_model)
+                reply = llm.chat(msgs, active_tools, model=preferred_model, use_qa=use_qa_model)
                 if self._cancel.is_set():
                     final = "Stopped."
                     break
@@ -735,9 +862,11 @@ class Agent:
                     ]
                 self.messages.append(entry)
                 if not calls:
+                    already_delivered = any(t in ("create_pdf", "generate_video") for t in executed_tool_names) and not last_tool_failed
                     if (
                         active_tools
                         and nudges < 3
+                        and not already_delivered
                         and (
                             (
                                 tools_executed == 0
@@ -798,9 +927,7 @@ class Agent:
                             })
                             continue
                     elif (
-                        executed_tool_names
-                        and set(executed_tool_names) <= {"open_app", "check_local_capability"}
-                        and _is_multi_step_command(user_text)
+                        _has_unfinished_app_step(user_text, executed_tool_names)
                         and active_tools
                         and nudges < 2
                     ):
@@ -812,9 +939,9 @@ class Agent:
                             self.messages,
                             active_tools,
                             failure_context=(
-                                "You only opened or checked the app so far, but the user asked for additional steps "
-                                "(e.g. search, play, type, click, send). Call ui_automate(goal=<remaining goal>, "
-                                "target_app_or_url='') now to inspect the open app and finish the task."
+                                "You only opened/searched so far, but did not finish the remaining app or browser steps "
+                                "(e.g. switch to the target app with open_app/focus_app and run ui_automate to search/play/click/type). "
+                                "Finish ALL remaining steps now, switching freely between apps and browsers."
                             ),
                             prefer_cloud=True,
                         )
@@ -832,9 +959,9 @@ class Agent:
                             self.messages.append({
                                 "role": "user",
                                 "content": (
-                                    "You only opened/checked the app so far, but did not finish the remaining steps of the command. "
-                                    "Do NOT stop at opening the app — execute the remaining steps now (e.g. ui_automate, app_search, "
-                                    "run_ui_actions, type_text, click_text) and verify completion."
+                                    "You only opened/searched so far, but did not finish the remaining steps of the command. "
+                                    "Switch freely to any remaining desktop apps or browsers (open_app, focus_app, ui_automate, "
+                                    "app_search, run_ui_actions, run_python) and execute ALL remaining steps to completion."
                                 ),
                             })
                             continue
@@ -860,6 +987,7 @@ class Agent:
                     self.on_event("thinking", {"text": reply.content})
                 force_final = False
                 cancelled = False
+                asked_mcq = False
                 for c in calls:
                     if self._cancel.is_set():
                         cancelled = True
@@ -906,11 +1034,23 @@ class Agent:
                         last_tool_failed = _tool_result_failed(result)
                         if last_tool_failed:
                             last_failure_text = result
+                        elif name in _FILE_GEN_TOOLS:
+                            for raw_fp in _MEDIA_FILE_PATH_RE.findall(str(result or "")):
+                                clean_fp = raw_fp.rstrip(".,;:!?)")
+                                if clean_fp and clean_fp not in created_files:
+                                    created_files.append(clean_fp)
                     policy.audit(name, args, result)
                     self.on_event("tool_result", {"name": name, "result": result})
                     self.messages.append({"role": "tool", "tool_call_id": c.id, "content": _truncate_tool_result(result)})
+                    if name == "ask_mcq" and str(result or "").startswith("[[JARVIS_MCQ:"):
+                        final = f"Pick your preferences below and click Submit so I can tailor this for you:\n{result}"
+                        self.messages.append({"role": "assistant", "content": final})
+                        asked_mcq = True
+                        break
                 if cancelled or self._cancel.is_set():
                     final = "Stopped."
+                    break
+                if asked_mcq:
                     break
                 if force_final:
                     if did_ui_action and not verified_ui and "verify_screen_state" in TOOLS:
@@ -920,13 +1060,13 @@ class Agent:
                         policy.audit("verify_screen_state", {}, v_res)
                         self.on_event("tool_result", {"name": "verify_screen_state", "result": v_res})
                     msgs = _compact_messages_for_budget(
-                        [{"role": "system", "content": system_prompt(self.channel, compact=use_compact)}] + self.messages,
+                        [{"role": "system", "content": system_prompt(self.channel, compact=use_compact, user_query=user_text)}] + self.messages,
                         max_chars=_budget_chars(),
                     )
                     if self._cancel.is_set():
                         final = "Stopped."
                         break
-                    final = llm.chat(msgs, tools=None).content or ""
+                    final = llm.chat(msgs, tools=None, model=preferred_model, use_qa=use_qa_model).content or ""
                     self.messages.append({"role": "assistant", "content": final})
                     break
             else:
@@ -949,6 +1089,29 @@ class Agent:
             return "Stopped."
         self.last_ran_tools = tools_executed > 0
         self.last_failed = last_tool_failed
+        missing_files = [p for p in created_files if p not in (final or "")]
+        if missing_files:
+            final = ((final or "").rstrip() + "\n" + "\n".join(missing_files)).strip()
+            for m in reversed(self.messages):
+                if m.get("role") == "assistant" and not m.get("tool_calls"):
+                    m["content"] = final
+                    break
+        latency_ms = int((time.monotonic() - t_start) * 1000)
+        last_call = llm.get_last_call()
+        trace_provider = last_call.get("provider") or (Config.QA_LLM_PROVIDER if use_qa_model else Config.LLM_PROVIDER)
+        trace_model = last_call.get("model") or (preferred_model or (Config.QA_LLM_MODEL if use_qa_model else Config.LLM_MODEL))
+        learning.record_trace(
+            query_class,
+            trace_provider,
+            trace_model,
+            latency_ms,
+            steps_taken or 1,
+            tools_executed,
+            not last_tool_failed,
+            error_type="" if not last_tool_failed else (last_failure_text[:80] if last_failure_text else "tool_failed"),
+        )
+        if tools_executed > 0 and not last_tool_failed:
+            memory.record_episode(user_text, query_class, executed_tool_names, final[:180], latency_ms, success=True)
         usage = llm.get_usage()
         print(
             f"[llm-usage] local={usage['local']} local_vision={usage['local_vision']} "

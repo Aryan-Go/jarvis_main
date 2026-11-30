@@ -17,8 +17,11 @@ _aborted = threading.Event()
 
 
 def _clean(text: str) -> str:
+    text = re.sub(r"\[\[JARVIS_MCQ:.*?\]\]", "", text, flags=re.S)
     text = re.sub(r"```.*?```", " code omitted ", text, flags=re.S)
     text = re.sub(r"https?://\S+", "link", text)
+    text = re.sub(r"(?:/Users/|~/)\S+", "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
     return re.sub(r"[*_#`>|]", "", text).strip()
 
 

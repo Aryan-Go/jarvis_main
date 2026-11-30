@@ -118,14 +118,20 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
 
             else:
                 # 3. Idle / standby waiting
-                if Config.WAKE_WORD_ENGINE in ("openwakeword", "porcupine"):
-                    controller.set_listening(f"🎙️ Say 'Hey {Config.ASSISTANT_NAME}' or click mic")
+                if Config.WAKE_WORD_ENGINE in ("openwakeword", "porcupine", "clap"):
+                    if Config.WAKE_WORD_ENGINE == "clap":
+                        controller.set_listening("👏 Clap twice or click mic")
+                    else:
+                        controller.set_listening(f"🎙️ Say 'Hey {Config.ASSISTANT_NAME}' or click mic")
                     woke = wait_for_wake_word(stop_event=controller.get_wake_interrupt_event())
                     if not woke:
                         # Interrupted by button click, pause, or quit
                         continue
                     controller.set_opening_mic("⏳ Opening mic...")
-                    console.print("[green]🎙️ Wake word detected — Opening mic...[/]")
+                    if Config.WAKE_WORD_ENGINE == "clap":
+                        console.print("[green]👏 Double clap detected — Opening mic...[/]")
+                    else:
+                        console.print("[green]🎙️ Wake word detected — Opening mic...[/]")
                     text = _listen_once(timeout=7)
                 else:
                     # Button-triggered or push mode
@@ -138,12 +144,17 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                         continue
 
             # 4. Handle captured voice command & continuous listening loop
+            empty_count = 0
             while not controller.is_paused() and not controller.is_stopped():
                 if not text:
                     if controller.is_paused() or controller.is_stopped():
                         break
+                    empty_count += 1
+                    if Config.WAKE_WORD_ENGINE in ("clap", "openwakeword", "porcupine") and empty_count >= 2:
+                        break
                     text = _listen_once(timeout=8)
                     continue
+                empty_count = 0
 
                 if controller.is_paused() or controller.is_stopped():
                     break
@@ -161,7 +172,14 @@ def _voice_worker(agent: Agent, controller: VoiceController) -> None:
                 # Check for sleep / pause / goodbye commands (stays running permanently in background)
                 if SLEEP_WORDS.search(text) or PAUSE_WORDS.search(text):
                     controller.set_speaking("🔊 Standing by...")
-                    tts.speak(f"Standing by. Just say 'Hey {Config.ASSISTANT_NAME}' or click the mic when you need me, {Config.USER_NAME}.")
+                    wake_hint = (
+                        "clap twice"
+                        if Config.WAKE_WORD_ENGINE == "clap"
+                        else f"say 'Hey {Config.ASSISTANT_NAME}'"
+                    )
+                    tts.speak(f"Standing by. Just {wake_hint} or click the mic when you need me, {Config.USER_NAME}.")
+                    if Config.WAKE_WORD_ENGINE in ("clap", "openwakeword", "porcupine"):
+                        break
                     controller.pause()
                     break
 

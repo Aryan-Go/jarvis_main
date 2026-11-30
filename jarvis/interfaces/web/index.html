@@ -178,6 +178,29 @@
     background: #0b0d14;
   }
 
+  .mcq-card {
+    margin-top: 10px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(15, 20, 32, 0.9); border: 1px solid rgba(59, 130, 246, 0.35);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .mcq-card.done { opacity: 0.72; }
+  .mcq-title { font-size: 13px; font-weight: 700; color: #93c5fd; }
+  .mcq-q { font-size: 12px; font-weight: 600; color: var(--text); margin-bottom: 5px; }
+  .mcq-opts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mcq-opt {
+    border: 1px solid var(--line); background: var(--panel2); color: var(--text);
+    border-radius: 999px; padding: 5px 11px; font-size: 11.5px; cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .mcq-opt:hover { background: #263148; }
+  .mcq-opt.sel { background: var(--user); border-color: #60a5fa; color: #fff; font-weight: 600; }
+  .mcq-submit {
+    align-self: flex-start; border: 0; border-radius: 8px; padding: 6px 14px;
+    background: var(--user); color: #fff; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .mcq-submit:hover { background: #3b82f6; }
+  .mcq-submit:disabled { opacity: 0.55; cursor: default; }
+
   .typing { align-self: flex-start; color: var(--muted); font-size: 12px; padding: 4px 18px; display: none; }
   .typing.on { display: block; }
 
@@ -467,12 +490,87 @@
       $("empty")?.remove();
       const el = document.createElement("div");
       el.className = "msg " + role;
+      let displayText = typeof text === "string" ? text : String(text || "");
+      let mcqData = null;
+      if (role === "assistant") {
+        const mcqMatch = displayText.match(/\[\[JARVIS_MCQ:(\{[\s\S]*?\})\]\]/);
+        if (mcqMatch) {
+          displayText = displayText.replace(mcqMatch[0], "").trim();
+          try { mcqData = JSON.parse(mcqMatch[1]); } catch (_) {}
+        }
+      }
       const body = document.createElement("div");
-      body.textContent = text;
+      body.textContent = displayText;
       el.appendChild(body);
 
-      if (role === "assistant" && typeof text === "string") {
-        const matches = text.match(/(?:\/Users\/|~\/)[^\s"'`<>|]+?\.(?:pdf|png|jpe?g|gif|webp|docx|md)/gi);
+      if (mcqData && Array.isArray(mcqData.questions) && mcqData.questions.length) {
+        const card = document.createElement("div");
+        card.className = "mcq-card";
+        const titleEl = document.createElement("div");
+        titleEl.className = "mcq-title";
+        titleEl.textContent = mcqData.title || "Customize Your Request";
+        card.appendChild(titleEl);
+
+        const selections = mcqData.questions.map(() => new Set());
+        mcqData.questions.forEach((q, qi) => {
+          const block = document.createElement("div");
+          const qEl = document.createElement("div");
+          qEl.className = "mcq-q";
+          qEl.textContent = `${qi + 1}. ${q.question}${q.multi ? " (select any)" : ""}`;
+          block.appendChild(qEl);
+          const optsEl = document.createElement("div");
+          optsEl.className = "mcq-opts";
+          (q.options || []).forEach((opt) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "mcq-opt";
+            btn.textContent = opt;
+            btn.onclick = () => {
+              if (card.classList.contains("done")) return;
+              if (q.multi) {
+                if (selections[qi].has(opt)) {
+                  selections[qi].delete(opt);
+                  btn.classList.remove("sel");
+                } else {
+                  selections[qi].add(opt);
+                  btn.classList.add("sel");
+                }
+              } else {
+                selections[qi].clear();
+                selections[qi].add(opt);
+                optsEl.querySelectorAll(".mcq-opt").forEach((b) => b.classList.remove("sel"));
+                btn.classList.add("sel");
+              }
+            };
+            optsEl.appendChild(btn);
+          });
+          block.appendChild(optsEl);
+          card.appendChild(block);
+        });
+
+        const subBtn = document.createElement("button");
+        subBtn.type = "button";
+        subBtn.className = "mcq-submit";
+        subBtn.textContent = "Submit & Generate";
+        subBtn.onclick = () => {
+          if (card.classList.contains("done") || !api()) return;
+          const lines = mcqData.questions.map((q, qi) => {
+            const chosen = Array.from(selections[qi]);
+            const ans = chosen.length ? chosen.join(", ") : (q.options?.[0] || "Default");
+            return `- ${q.question}: ${ans}`;
+          });
+          card.classList.add("done");
+          subBtn.disabled = true;
+          subBtn.textContent = "Submitted ✓";
+          window.jarvis.setBusy(true);
+          api().send_text("My preferences:\n" + lines.join("\n"), $("speak").checked);
+        };
+        card.appendChild(subBtn);
+        el.appendChild(card);
+      }
+
+      if (role === "assistant" && typeof displayText === "string") {
+        const matches = displayText.match(/(?:\/Users\/|~\/)[^\s"'`<>|]+?\.(?:pdf|png|jpe?g|gif|webp|mp4|mov|webm|docx|xlsx|csv|md)/gi);
         if (matches && matches.length) {
           const seen = new Set();
           const att = document.createElement("div");
@@ -494,13 +592,14 @@
                 chat.scrollTop = chat.scrollHeight;
               });
             } else {
+              const isVid = /\.(mp4|mov|webm)$/i.test(p);
               const chip = document.createElement("button");
               chip.type = "button";
               chip.className = "file-chip";
-              chip.textContent = `📄 ${fname}`;
+              chip.textContent = `${isVid ? "🎬" : "📄"} ${fname}`;
               const act = document.createElement("span");
               act.className = "act";
-              act.textContent = "Open";
+              act.textContent = isVid ? "Play" : "Open";
               chip.appendChild(act);
               chip.onclick = () => api()?.open_file(p);
               att.appendChild(chip);

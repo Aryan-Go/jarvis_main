@@ -28,12 +28,17 @@ def _int(name: str, default: int) -> int:
 # ---- LLM provider presets (all speak the OpenAI-compatible chat API) ----
 PROVIDERS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY"),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-2.5-flash", "GEMINI_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite", "GEMINI_API_KEY"),
     "anthropic": ("https://api.anthropic.com/v1/", "claude-sonnet-4-5", "ANTHROPIC_API_KEY"),
     "groq": ("https://api.groq.com/openai/v1", "qwen/qwen3.8-27b", "GROQ_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5", "OPENROUTER_API_KEY"),
     "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY"),
     "ollama": ("http://localhost:11434/v1", "llama3.2:latest", ""),
+    # Apple Silicon native local MLX server (mlx_lm.server --port 8080)
+    "mlx": ("http://localhost:8080/v1", "mlx-community/Qwen3-8B-4bit", ""),
+    # Free ultra-fast / fallback cloud providers (OpenAI-compatible)
+    "cerebras": ("https://api.cerebras.ai/v1", "llama3.1-8b", "CEREBRAS_API_KEY"),
+    "sambanova": ("https://api.sambanova.ai/v1", "Meta-Llama-3.3-70B-Instruct", "SAMBANOVA_API_KEY"),
     # NVIDIA-hosted open models (build.nvidia.com), e.g. Nemotron
     "nvidia": ("https://integrate.api.nvidia.com/v1", "nvidia/llama-3.3-nemotron-super-49b-v1", "NVIDIA_API_KEY"),
     # Nebius serverless inference (Token Factory) serving open models incl. NVIDIA Nemotron; override LLM_MODEL as needed
@@ -75,20 +80,32 @@ class Config:
     LLM_CLOUD_MODEL = _get("LLM_CLOUD_MODEL") or _cl_model
     LLM_CLOUD_API_KEY = _get("LLM_CLOUD_API_KEY") or (_get(_cl_key_env) if _cl_key_env else "") or ""
     GROQ_SECONDARY_MODEL = _get("GROQ_SECONDARY_MODEL", "openai/gpt-oss-20b")
+    GROQ_MODEL_POOL = [
+        m.strip() for m in _get(
+            "GROQ_MODEL_POOL",
+            "qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b",
+        ).split(",") if m.strip()
+    ]
+    GEMINI_MODEL_POOL = [
+        m.strip() for m in _get(
+            "GEMINI_MODEL_POOL",
+            "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash,gemini-flash-lite-latest",
+        ).split(",") if m.strip()
+    ]
 
     # Dedicated Q&A model (normal questions & Q&A PDF/image outputs)
     QA_LLM_PROVIDER = _get("QA_LLM_PROVIDER", "gemini").lower()
     _qa_base, _qa_model, _qa_key_env = PROVIDERS.get(QA_LLM_PROVIDER, PROVIDERS["gemini"])
     QA_LLM_BASE_URL = _get("QA_LLM_BASE_URL") or _qa_base
-    QA_LLM_MODEL = _get("QA_LLM_MODEL") or "gemini-2.5-flash"
-    QA_LLM_FALLBACK_MODEL = _get("QA_LLM_FALLBACK_MODEL") or "gemini-2.5-flash-lite"
+    QA_LLM_MODEL = _get("QA_LLM_MODEL") or "gemini-3.5-flash-lite"
+    QA_LLM_FALLBACK_MODEL = _get("QA_LLM_FALLBACK_MODEL") or "gemini-3.1-flash-lite"
     QA_LLM_API_KEY = _get("QA_LLM_API_KEY") or (_get(_qa_key_env) if _qa_key_env else "") or ""
 
     # Safety
     CONFIRM_MODE = _get("CONFIRM_MODE", "dangerous").lower()  # always | dangerous | never
 
     # Voice
-    WAKE_WORD_ENGINE = _get("WAKE_WORD_ENGINE", "openwakeword").lower()  # porcupine | openwakeword | none
+    WAKE_WORD_ENGINE = _get("WAKE_WORD_ENGINE", "openwakeword").lower()  # clap | porcupine | openwakeword | none
     WAKE_WORD = _get("WAKE_WORD", "jarvis")
     PICOVOICE_ACCESS_KEY = _get("PICOVOICE_ACCESS_KEY")
     STT_ENGINE = _get("STT_ENGINE", "whisper_local").lower()  # whisper_local | whisper_mlx | google | openai | groq
@@ -107,6 +124,9 @@ class Config:
     GEMINI_API_KEY = _get("GEMINI_API_KEY")
     OPENAI_API_KEY = _get("OPENAI_API_KEY")
     GROQ_API_KEY = _get("GROQ_API_KEY")
+    OPENROUTER_API_KEY = _get("OPENROUTER_API_KEY")
+    CEREBRAS_API_KEY = _get("CEREBRAS_API_KEY")
+    SAMBANOVA_API_KEY = _get("SAMBANOVA_API_KEY")
 
     # Email (IMAP/SMTP — works with Gmail App Passwords, Outlook, iCloud, ...)
     EMAIL_ADDRESS = _get("EMAIL_ADDRESS")
@@ -143,4 +163,44 @@ class Config:
     ]
 
 
+BUILTIN_MODELS: list[dict] = [
+    {"id": "qwen/qwen3.8-27b", "provider": "groq", "role": "execution", "min_ram_gb": 0, "notes": "Ultra-fast cloud tool execution (~0.11s)"},
+    {"id": "openai/gpt-oss-120b", "provider": "groq", "role": "execution", "min_ram_gb": 0, "notes": "Large Groq reasoning & execution pool member (~0.40s)"},
+    {"id": "openai/gpt-oss-20b", "provider": "groq", "role": "execution", "min_ram_gb": 0, "notes": "Fast Groq execution pool member (~0.15s)"},
+    {"id": "gemini-3.5-flash-lite", "provider": "gemini", "role": "qa", "min_ram_gb": 0, "notes": "Fastest Gemini 3.5 decision, JSON overflow & Q&A model"},
+    {"id": "gemini-3.1-flash-lite", "provider": "gemini", "role": "qa", "min_ram_gb": 0, "notes": "Ultra-fast Gemini 3.1 pool member (~0.70s)"},
+    {"id": "gemini-2.5-flash", "provider": "gemini", "role": "qa", "min_ram_gb": 0, "notes": "Gemini 2.5 deep Q&A & research (~1.45s)"},
+    {"id": "gemini-flash-lite-latest", "provider": "gemini", "role": "qa", "min_ram_gb": 0, "notes": "Rolling latest Gemini Flash-Lite pool member"},
+    {"id": "llama3.1-8b", "provider": "cerebras", "role": "execution", "min_ram_gb": 0, "notes": "Optional Cerebras Wafer-Scale Engine free overflow"},
+    {"id": "Meta-Llama-3.3-70B-Instruct", "provider": "sambanova", "role": "execution", "min_ram_gb": 0, "notes": "Optional SambaNova free overflow (20 RPM)"},
+    {"id": "openrouter/free", "provider": "openrouter", "role": "qa", "min_ram_gb": 0, "notes": "Optional OpenRouter auto-routed free pool"},
+    {"id": "qwen3:4b-instruct-2507-q4_K_M", "provider": "ollama", "role": "local", "min_ram_gb": 6, "notes": "Fastest local offline execution fallback"},
+    {"id": "qwen3:8b", "provider": "ollama", "role": "local", "min_ram_gb": 8, "notes": "Balanced local reasoning + tool calling (16GB Mac)"},
+    {"id": "gemma3:4b", "provider": "ollama", "role": "local", "min_ram_gb": 6, "notes": "Lightweight fast local Q&A"},
+    {"id": "gemma3:12b", "provider": "ollama", "role": "local", "min_ram_gb": 12, "notes": "High-quality local Q&A for 16GB+ unified memory"},
+    {"id": "qwen3-vl:8b-instruct", "provider": "ollama", "role": "vision", "min_ram_gb": 10, "notes": "Local screen & image understanding"},
+    {"id": "mlx-community/Qwen3-8B-4bit", "provider": "mlx", "role": "local", "min_ram_gb": 8, "notes": "Apple Silicon native MLX fastest local inference"},
+    {"id": "mlx-community/gemma-3-12b-it-4bit", "provider": "mlx", "role": "local", "min_ram_gb": 12, "notes": "Apple Silicon native MLX 12B Q&A"},
+]
+
+
+def recommend_models_for_hardware() -> dict:
+    """Detect total Mac RAM and return OpenJarvis-style compatible models for this machine."""
+    import subprocess
+    ram_bytes = 0
+    try:
+        ram_bytes = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            ram_bytes = int(out)
+        except Exception:
+            ram_bytes = 0
+    ram_gb = round(ram_bytes / (1024 ** 3), 1) if ram_bytes > 0 else 16.0
+    recs = [m for m in BUILTIN_MODELS if m["min_ram_gb"] <= ram_gb]
+    return {"ram_gb": ram_gb, "recommended": recs}
+
+
 Config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+Config.BUILTIN_MODELS = BUILTIN_MODELS
+Config.recommend_models_for_hardware = staticmethod(recommend_models_for_hardware)

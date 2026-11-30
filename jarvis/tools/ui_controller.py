@@ -99,6 +99,61 @@ def front_app() -> str:
     ).lower()
 
 
+def _is_browser_app(app_name: str) -> bool:
+    low = (app_name or "").strip().lower()
+    if not low:
+        return False
+    if browser_dom.resolve_dom_browser(low) is not None:
+        return True
+    return any(b in low for b in ("brave", "chrome", "safari", "arc", "edge", "firefox"))
+
+
+def _front_window_title() -> str:
+    return _sh(
+        "osascript",
+        "-e",
+        'tell application "System Events" to tell (first application process whose frontmost is true) to get name of front window',
+        timeout=1.0,
+    )[:80]
+
+
+def _wait_for_ui_settle(actions: list[dict], app_name: str, prev_title: str = "") -> bool:
+    """Wait appropriately after UI actions so websites/apps finish loading; return True if cancelled."""
+    is_nav = False
+    for a in actions:
+        t = a.get("type")
+        if t in ("click_xy", "click_text"):
+            is_nav = True
+            break
+        if t == "type_at" and a.get("press_enter", True):
+            is_nav = True
+            break
+        if t == "press" and str(a.get("key", "")).lower() in ("enter", "return"):
+            is_nav = True
+            break
+        if t == "hotkey":
+            keys_low = {str(k).lower() for k in (a.get("keys") or [])}
+            if keys_low & {"t", "l", "n", "return", "enter"}:
+                is_nav = True
+                break
+
+    if not is_nav:
+        return _interruptible_sleep(0.35)
+
+    if _is_browser_app(app_name):
+        if _interruptible_sleep(0.9):
+            return True
+        for _ in range(7):
+            cur = _front_window_title()
+            if cur and prev_title and cur != prev_title:
+                return _interruptible_sleep(0.8)
+            if _interruptible_sleep(0.25):
+                return True
+        return False
+
+    return _interruptible_sleep(0.85)
+
+
 def screen_size() -> tuple[int, int]:
     return computer._screen_size()
 
@@ -982,11 +1037,11 @@ def _browser_mentioned(text: str) -> str:
     {
         "goal": "Exact user goal to accomplish inside the active app or website",
         "target_app_or_url": "Optional app name or URL to open first",
-        "max_steps": "Maximum observe-act cycles (default 4)",
+        "max_steps": "Maximum observe-act cycles (default 8)",
     },
     category="computer",
 )
-def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> str:
+def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 8) -> str:
     from .. import llm
     from .system import _active_browser, _preferred_browser, _wait_for_front_app, open_app
     from .web import open_in_browser
@@ -1011,24 +1066,25 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             if browser:
                 _wait_for_front_app(browser, timeout=4.0)
                 target_app = browser
-            if _interruptible_sleep(0.6):
+            if _interruptible_sleep(2.0):
                 return "Stopped by user."
         elif low_t in _generic_browsers:
             browser = _browser_mentioned(goal) or _active_browser() or _preferred_browser() or "Safari"
             open_app(browser)
             _wait_for_front_app(browser, timeout=4.0)
             target_app = browser
-            if _interruptible_sleep(0.35):
+            if _interruptible_sleep(0.8):
                 return "Stopped by user."
         else:
             open_app(raw_target)
             _wait_for_front_app(raw_target, timeout=4.0)
             target_app = raw_target
-            if _interruptible_sleep(0.4):
+            if _interruptible_sleep(0.8):
                 return "Stopped by user."
 
     steps = max(1, min(int(max_steps), 8))
     last_app = ""
+    last_win_title = ""
 
     decision_sys_msg = (
         "Universal macOS UI decision engine (works for any desktop app or website). Input JSON has els: [{id, r, t}].\n"
@@ -1045,8 +1101,9 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
         "2) If a search bar is not visible in an app, try a universal shortcut (e.g. ['command','k'], ['command','f'], or ['command','l'] in browsers).\n"
         "3) If the goal asks to open a new tab in a browser, emit {\"op\":\"hotkey\",\"keys\":[\"command\",\"t\"]} first, then type the query or URL.\n"
         "4) NEVER click or re-type into a search bar once matching results are already displayed.\n"
-        "5) Set done=true ONLY when the live UI clearly shows the goal is completed. Emit 1-2 ops per step.\n"
-        "6) Once hist shows you already executed the final action of the goal (e.g. clicked Play, Submit, Send, or opened the target item) with no error, IMMEDIATELY set done=true and emit [] — NEVER wait repeatedly or click the same toggle button a second time."
+        "5) Set done=true ONLY when the live UI clearly shows the goal is completed. Batch 1-3 deterministic sequential ops on visible elements in ONE step (e.g. click input + type + click Submit, or hotkey + type + Enter) instead of spending extra cycles, but stop the batch right after any click/navigation that opens a new page or tab.\n"
+        "6) Once hist shows you already executed the final action of the goal (e.g. clicked Play, Submit, Send, or opened the target item) with no error, IMMEDIATELY set done=true and emit [] — NEVER wait repeatedly or click Create/New/Open/Blank or the same toggle button a second time while a page or new tab is still loading.\n"
+        "7) To play a song, podcast episode, or media row when no Play icon is visible, use {\"op\":\"dblclick\",\"id\":N} on the row (or click it to open its page and click Play on the next screen) — NEVER set done=true after only single-clicking text."
     )
 
     vision_sys_msg = (
@@ -1070,7 +1127,7 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
     )
 
     def _plan_via_decision(step_num: int, use_cloud: bool) -> tuple[dict | None, bool]:
-        nonlocal last_app
+        nonlocal last_app, last_win_title
         if is_ui_cancelled():
             return None, True
         ui = inspect_ui()
@@ -1078,6 +1135,7 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             return None, True
         last_app = str(ui.get("front_app", ""))
         win_title = str(ui.get("window_title", ""))[:60]
+        last_win_title = win_title
         src = str(ui.get("source", "ax_ocr"))
         compact_els, id_map = _build_ui_elements(ui)
         if not compact_els:
@@ -1117,12 +1175,13 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
         }, True
 
     def _plan_via_vision(step_num: int, hist_txt: str, use_cloud: bool) -> dict | None:
-        nonlocal last_app
+        nonlocal last_app, last_win_title
         shot = capture_screen_jpeg()
         if shot is None:
             return None
         jpg, img_w, img_h, sw, shh = shot
         last_app = front_app()
+        last_win_title = _front_window_title()
         vision_user_msg = (
             f"Goal: {goal}\n"
             f"Step: {step_num}/{steps}\n"
@@ -1151,8 +1210,24 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
         return None
 
     executed_sigs: set[str] = set()
+    executed_clicks: list[tuple[int, int, str]] = []
     real_actions_done = 0
+    repeated_wait_used = False
     escalate_next = False
+
+    def _is_duplicate_click(act: dict, cur_title: str) -> bool:
+        if act.get("type") != "click_xy":
+            return False
+        sig = _action_sig(act)
+        if sig and sig in executed_sigs:
+            return True
+        if "x" in act and "y" in act:
+            ax, ay = int(act["x"]), int(act["y"])
+            for px, py, ptitle in executed_clicks:
+                if ptitle == cur_title and abs(ax - px) <= 28 and abs(ay - py) <= 28:
+                    return True
+        return False
+
     for step in range(1, steps + 1):
         if is_ui_cancelled():
             return "Stopped by user."
@@ -1198,8 +1273,13 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
             return f"Completed in {last_app}: {reason or goal}"
 
         if real_actions_done > 0 and all(a.get("type") == "click_xy" for a in actions):
-            sigs = [_action_sig(a) for a in actions]
-            if sigs and all(s and s in executed_sigs for s in sigs):
+            if all(_is_duplicate_click(a, last_win_title) for a in actions):
+                if not repeated_wait_used:
+                    repeated_wait_used = True
+                    history.append(f"Step {step}: skipped duplicate click on same screen; waiting for page/tab to load")
+                    if _interruptible_sleep(2.2):
+                        return "Stopped by user."
+                    continue
                 return f"Completed in {last_app}: {reason or goal}"
 
         if target_app:
@@ -1215,21 +1295,25 @@ def ui_automate(goal: str, target_app_or_url: str = "", max_steps: int = 4) -> s
         if is_ui_cancelled():
             return "Stopped by user."
 
+        prev_title = last_win_title or _front_window_title()
         act_res = exec_actions(actions)
         if act_res.get("cancelled") or is_ui_cancelled():
             return "Stopped by user."
         if act_res.get("problem"):
             escalate_next = True
         else:
+            repeated_wait_used = False
             for a in actions:
                 if a.get("type") != "wait":
                     real_actions_done += 1
+                if a.get("type") == "click_xy" and "x" in a and "y" in a:
+                    executed_clicks.append((int(a["x"]), int(a["y"]), prev_title))
                 sig = _action_sig(a)
                 if sig:
                     executed_sigs.add(sig)
         summary = act_res.get("problem") or act_res.get("reply") or "ok"
         history.append(f"Step {step}: {reason} -> {summary}")
-        if _interruptible_sleep(0.35):
+        if _wait_for_ui_settle(actions, last_app, prev_title):
             return "Stopped by user."
 
     return f"Finished {steps} UI automation steps in {last_app}. History: " + " | ".join(history)

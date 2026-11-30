@@ -227,6 +227,53 @@ def resolve_app(name: str) -> tuple[str, str] | None:
     return None
 
 
+_PURE_WEB_HOSTS = {
+    "google", "youtube", "github", "wikipedia", "reddit", "amazon", "linkedin",
+    "twitter", "x", "netflix", "stackoverflow", "medium", "npmjs", "pypi",
+    "docs", "aws", "azure", "microsoft", "apple", "bing", "duckduckgo",
+    "yahoo", "office", "live", "openai", "chatgpt", "anthropic", "claude",
+}
+
+_WEB_HOST_TO_APP = {
+    "open.spotify.com": "Spotify",
+    "spotify.com": "Spotify",
+    "web.whatsapp.com": "WhatsApp",
+    "whatsapp.com": "WhatsApp",
+    "teams.microsoft.com": "Microsoft Teams",
+    "music.apple.com": "Music",
+    "web.telegram.org": "Telegram",
+    "telegram.org": "Telegram",
+    "app.slack.com": "Slack",
+    "slack.com": "Slack",
+    "discord.com": "Discord",
+    "zoom.us": "zoom.us",
+    "figma.com": "Figma",
+    "notion.so": "Notion",
+    "www.notion.so": "Notion",
+}
+
+
+def resolve_native_app_for_url(url: str) -> str | None:
+    """Return installed native Mac app name if `url` belongs to an app installed locally, else None."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return None
+    if not host:
+        return None
+    candidate = _WEB_HOST_TO_APP.get(host)
+    if not candidate:
+        trimmed = re.sub(r"^(?:www|open|web|app|play|mail|music)\.", "", host)
+        brand = trimmed.split(".")[0] if trimmed else ""
+        if len(brand) < 3 or brand in _PURE_WEB_HOSTS:
+            return None
+        candidate = brand
+    found = resolve_app(candidate)
+    if found:
+        return found[0]
+    return None
+
+
 @tool("List installed macOS applications on this Mac. Optionally filter by query (e.g. 'browser', 'code', 'office').",
       {"query": "Optional filter keyword"}, category="system")
 def list_installed_apps(query: str = "") -> str:

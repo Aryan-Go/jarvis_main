@@ -26,6 +26,11 @@ def _conn() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS sessions ("
         "id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT)"
     )
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS episodes ("
+        "id INTEGER PRIMARY KEY, ts TEXT, query TEXT, query_class TEXT, "
+        "tools_used TEXT, outcome TEXT, latency_ms INTEGER, success INTEGER DEFAULT 1)"
+    )
     cols = {r[1] for r in c.execute("PRAGMA table_info(history)").fetchall()}
     if "session_id" not in cols:
         c.execute("ALTER TABLE history ADD COLUMN session_id TEXT DEFAULT 'default'")
@@ -41,28 +46,179 @@ def _conn() -> sqlite3.Connection:
             "INSERT INTO sessions(id, title, created_at, updated_at) VALUES(?,?,?,?)",
             ("default", "Previous Chats", created, updated),
         )
+    try:
+        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(key, value)")
+        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(query, tools_used, outcome)")
+        if c.execute("SELECT 1 FROM facts_fts LIMIT 1").fetchone() is None and c.execute("SELECT 1 FROM facts LIMIT 1").fetchone() is not None:
+            c.execute("INSERT INTO facts_fts(key, value) SELECT key, value FROM facts")
+        if c.execute("SELECT 1 FROM episodes_fts LIMIT 1").fetchone() is None and c.execute("SELECT 1 FROM episodes WHERE success = 1 LIMIT 1").fetchone() is not None:
+            c.execute("INSERT INTO episodes_fts(query, tools_used, outcome) SELECT query, tools_used, outcome FROM episodes WHERE success = 1")
+    except sqlite3.OperationalError:
+        pass
     c.commit()
     return c
 
 
 _db = _conn()
 
+_STOPWORDS = {
+    "the", "and", "for", "with", "this", "that", "from", "have", "what",
+    "how", "can", "you", "please", "jarvis", "are", "was", "were", "will",
+    "about", "into", "your", "just", "now", "then", "than", "make", "open",
+}
+
+
+def _fts_query(text: str) -> str:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(tok) < 2 or tok in _STOPWORDS or tok in seen:
+            continue
+        seen.add(tok)
+        tokens.append(tok)
+        if len(tokens) >= 10:
+            break
+    return " OR ".join(tokens)
+
 
 def remember(key: str, value: str) -> None:
+    clean_k = key.strip().lower()
+    clean_v = value.strip()
     with _lock:
         _db.execute(
             "INSERT INTO facts(key,value,updated) VALUES(?,?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated=excluded.updated",
-            (key.strip().lower(), value.strip(), dt.datetime.now().isoformat(timespec="minutes")),
+            (clean_k, clean_v, dt.datetime.now().isoformat(timespec="minutes")),
         )
+        try:
+            _db.execute("DELETE FROM facts_fts WHERE key = ?", (clean_k,))
+            _db.execute("INSERT INTO facts_fts(key, value) VALUES(?, ?)", (clean_k, clean_v))
+        except sqlite3.OperationalError:
+            pass
         _db.commit()
 
 
 def forget(key: str) -> int:
+    like = f"%{key.lower()}%"
     with _lock:
-        n = _db.execute("DELETE FROM facts WHERE key LIKE ?", (f"%{key.lower()}%",)).rowcount
+        n = _db.execute("DELETE FROM facts WHERE key LIKE ?", (like,)).rowcount
+        try:
+            _db.execute("DELETE FROM facts_fts WHERE key LIKE ?", (like,))
+        except sqlite3.OperationalError:
+            pass
         _db.commit()
         return n
+
+
+def retrieve_relevant_facts(query: str, limit: int = 10, core_recent: int = 5) -> list[tuple[str, str]]:
+    """Retrieve query-matched facts via FTS5 BM25 merged with most recently updated core facts."""
+    fts_q = _fts_query(query)
+    if not fts_q:
+        return all_facts(limit=limit)
+    matched: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    with _lock:
+        try:
+            rows = _db.execute(
+                "SELECT key, value FROM facts_fts WHERE facts_fts MATCH ? ORDER BY bm25(facts_fts) LIMIT ?",
+                (fts_q, limit),
+            ).fetchall()
+            for k, v in rows:
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    matched.append((k, v))
+        except sqlite3.OperationalError:
+            rows = _db.execute(
+                "SELECT key, value FROM facts ORDER BY updated DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return rows
+        recent_rows = _db.execute(
+            "SELECT key, value FROM facts ORDER BY updated DESC LIMIT ?",
+            (max(core_recent, limit),),
+        ).fetchall()
+    merged = list(matched)
+    recent_added = 0
+    for k, v in recent_rows:
+        if len(merged) >= limit:
+            break
+        if k in seen_keys:
+            continue
+        if matched and recent_added >= core_recent:
+            break
+        seen_keys.add(k)
+        merged.append((k, v))
+        recent_added += 1
+    return merged[:limit]
+
+
+def record_episode(
+    query: str,
+    query_class: str,
+    tools_used: list[str],
+    outcome: str,
+    latency_ms: int,
+    success: bool = True,
+) -> None:
+    """Record a completed tool-using episode for future few-shot retrieval."""
+    clean_q = re.sub(r"\s+", " ", (query or "")).strip()[:240]
+    if not clean_q:
+        return
+    tools_str = ", ".join(tools_used[:12])
+    clean_out = re.sub(r"\s+", " ", (outcome or "")).strip()[:240]
+    now = _now_iso()
+    with _lock:
+        _db.execute(
+            "INSERT INTO episodes(ts, query, query_class, tools_used, outcome, latency_ms, success) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (now, clean_q, query_class, tools_str, clean_out, int(latency_ms), 1 if success else 0),
+        )
+        if success:
+            try:
+                _db.execute(
+                    "INSERT INTO episodes_fts(query, tools_used, outcome) VALUES(?,?,?)",
+                    (clean_q, tools_str, clean_out),
+                )
+            except sqlite3.OperationalError:
+                pass
+        _db.execute(
+            "DELETE FROM episodes WHERE id NOT IN (SELECT id FROM episodes ORDER BY id DESC LIMIT 500)"
+        )
+        _db.commit()
+
+
+def retrieve_similar_episodes(query: str, limit: int = 2) -> list[dict]:
+    """Retrieve proven past tool workflows matching the user's request via FTS5 BM25."""
+    fts_q = _fts_query(query)
+    if not fts_q:
+        return []
+    with _lock:
+        try:
+            rows = _db.execute(
+                "SELECT e.query, e.tools_used, e.outcome, e.latency_ms "
+                "FROM episodes_fts f "
+                "JOIN episodes e ON e.query = f.query AND e.tools_used = f.tools_used AND e.success = 1 "
+                "WHERE episodes_fts MATCH ? "
+                "ORDER BY bm25(episodes_fts), e.id DESC LIMIT ?",
+                (fts_q, limit * 2),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for q, tools_str, outcome, lat in rows:
+        if q in seen:
+            continue
+        seen.add(q)
+        out.append({
+            "query": q,
+            "tools_used": tools_str,
+            "outcome": outcome,
+            "latency_ms": int(lat or 0),
+        })
+        if len(out) >= limit:
+            break
+    return out
 
 
 def search(query: str) -> list[tuple]:
