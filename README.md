@@ -1,161 +1,157 @@
-<div align="center">
-  <img src="assets/app_icon.png" alt="Jarvis App Icon" width="128" height="128" />
-  <h1>Jarvis — Personal macOS AI Assistant</h1>
-  <p>
-    An agentic, voice-enabled macOS AI assistant inspired by J.A.R.V.I.S. It <b>actually executes tasks</b> on your Mac:
-    DOM-first browser automation, live desktop control, multi-session chat &amp; persistent memory, email summaries,
-    WhatsApp / iMessage, Reminders, Calendar, Spotify, and Telegram remote control.
-  </p>
-</div>
+# Jarvis — Real-Time macOS Voice & Screen AI Assistant
 
-<p align="center">
-  <img src="assets/app_chat.png" alt="Jarvis Desktop App — Multi-Chat History & 4 Controls" width="900" />
-</p>
+A fast, voice-first macOS desktop assistant inspired by **OpenAI Skydive** and **Freefall** (`walidboulanouar/freefall`).
+Talk to your Mac, let it see your screen in real time, and watch it click, type, search, code, and automate apps smoothly.
 
 ---
 
-## Live Demos (GIFs & End-to-End Video)
+## 1. The 2-Model Architecture (Simple & Fast)
 
-### 1. Desktop App: Latency-Accurate Mic, Real Stop, Mute & Send
-The redesigned native macOS Desktop App ([`desktop_app.py`](jarvis/interfaces/desktop_app.py), [`index.html`](jarvis/interfaces/web/index.html)) includes:
-- **Mic Toggle (`Mic Off` → `Opening…` → `Mic Live`)**: Stays amber (`Opening…`) until the microphone stream is open, calibrated, and actually recording — never cutting off your first words.
-- **Stop (`⏹ Stop`)**: Cooperatively cancels active LLM reasoning, `ui_automate` / `exec_actions` loops, and TTS playback immediately.
-- **Mute (`🔇 Mute`)**: Silences active or pending speech output on the spot without stopping listening.
-- **Send (`↑ Send`)**: Dedicated message button that never morphs into Stop.
+Instead of juggling 8+ models and slow multi-layer planners, Jarvis runs on **just 2 models**:
 
-<p align="center">
-  <img src="assets/demo_voice_chat.gif" alt="Jarvis Voice & Desktop Controls Demo" width="860" />
-</p>
+| Role | Model | What It Does | Speed |
+| :--- | :--- | :--- | :--- |
+| **Model 1 — Live Brain** | `gemini-4-live` (Gemini Live WebSocket) | Hears your voice live, watches your screen (~1 FPS), speaks back natively, and directly controls your Mac (`act` + `web_search`). | Real-time (~200–400ms) |
+| **Model 2 — Worker Brain** | `gemini-3.5-flash-lite` (Gemini API) | Handles heavy/non-GUI tasks when delegated (coding, files, PDFs, shell commands, email, WhatsApp, multi-tab research) and fast streaming UI fallback (`ui_automate`). | Fast (~0.5–1.0s/step) |
 
-### 2. DOM-First Browser Automation (Zero Screenshots / OCR)
-When a supported browser (**Brave Browser**, **Google Chrome**, **Safari**, **Arc**, **Microsoft Edge**) is active, [`browser_dom.py`](jarvis/tools/browser_dom.py) queries the live page DOM directly via AppleScript JavaScript and maps interactive elements to exact macOS screen `(x, y)` coordinates — skipping `screencapture`, Vision OCR, and vision LLM calls.
+### How a Request Flows (Skydive / Freefall Style)
 
-<p align="center">
-  <img src="assets/demo_browser_dom.gif" alt="Jarvis DOM-First Browser Automation Demo" width="860" />
-</p>
+```text
+  You speak (Hold Control / Push-to-Talk)
+        │
+        ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │  Model 1: gemini-4-live  (jarvis/live_session.py)        │
+  │  • Receives live mic PCM audio + 1 FPS screen JPEG       │
+  │  • Speaks back natively with instant barge-in            │
+  └───────────┬──────────────────┬──────────────────┬────────┘
+              │                  │                  │
+        act(lines)       web_search(query)    delegate(task)
+     (On-screen UI)       (Instant facts)    (Heavy/workspace)
+              │                  │                  │
+              ▼                  ▼                  ▼
+  ┌──────────────────┐  ┌────────────────┐  ┌─────────────────────────────┐
+  │ macOS UI Engine  │  │ Tavily / Web   │  │ Model 2: Worker Agent       │
+  │ • Browser DOM    │  │ Search (~0.8s) │  │ (gemini-3.5-flash-lite)     │
+  │ • Native AX Tree │  └────────────────┘  │ • Files, VS Code, Terminal  │
+  │ • Cached OCR     │                      │ • PDFs, Email, WhatsApp     │
+  │ • Virtual Cursor │                      │ • Fast batched ui_automate  │
+  └──────────────────┘                      └─────────────────────────────┘
+```
 
-> **One-time browser setting for DOM mode:**
-> - **Brave / Chrome / Arc / Edge**: `View → Developer → Allow JavaScript from Apple Events`
-> - **Safari**: `Develop → Allow JavaScript from Apple Events`
-> *(If disabled, Jarvis automatically falls back to Accessibility + Apple Vision OCR.)*
-
-### 3. Multi-Chat Sessions & Persistent Long-Term Memory
-Switch between past conversations with full session context reloaded into [`Agent`](jarvis/agent.py), or inspect, add, and delete remembered facts directly in the **Memory** sidebar tab ([`memory.py`](jarvis/memory.py)).
-
-<p align="center">
-  <img src="assets/app_memory.png" alt="Jarvis Memory & Preferences Tab" width="860" />
-</p>
-
-### 4. End-to-End Video Walkthrough
-
-<video src="assets/jarvis_end_to_end_demo.mp4" controls width="860"></video>
-
-> Can't preview inline? Download or open the full H.264 walkthrough directly: **[`assets/jarvis_end_to_end_demo.mp4`](assets/jarvis_end_to_end_demo.mp4)**
+### Why It's Fast Now (Key Freefall-Inspired Upgrades)
+1. **Atomic UI Commands (`act`):** Instead of clicking a field (1 round-trip) and then typing (another round-trip), Model 1 emits single atomic commands:
+   - `type @"Where to?" "Bengaluru"` — finds, clicks, clears, and types in one step.
+   - `select @"Where to?" "Bengaluru"` — types into autocomplete dropdowns (like Google Flights / Maps), waits, and selects the top suggestion automatically.
+   - `type_enter @"Search" "lofi beats"` — clicks, types, and submits.
+2. **Instant `web_search` in Live Mode:** Quick lookups (flight fares, prices, facts) run in ~0.8s without triggering a slow multi-step agent loop.
+3. **Zero Pre-Plan Overhead (`AGENT_FAST_MODE=True`):** The Worker Agent executes tools immediately instead of wasting 2–3 extra LLM calls (~10s) pre-planning.
+4. **Batched Streaming UI + Frame-Hash Caching:** `ui_automate` batches up to 3 actions per LLM call and caches OCR results when the screen hasn't changed (`0ms` cache hit).
+5. **Emergency Killswitch:** Instant stop on barge-in or hotkey so the mouse/keyboard are always under your control.
 
 ---
 
-## Architecture
+## 2. Project Map (Only the Files You Need to Know)
 
-```mermaid
-flowchart LR
-    W["Wake word<br/>(openWakeWord / Porcupine)"] --> S["Speech-to-Text<br/>(MLX Whisper / faster-whisper / Groq)"]
-    UI["Desktop App (pywebview)<br/>4 Controls · Multi-Chat · Memory UI"] --> A
-    T["CLI / Telegram"] --> A
-    S --> A["Agent Loop (agent.py)<br/>Cancelable LLM + Tool Calling"]
-    A <--> M["SQLite Memory (memory.py)<br/>Sessions + History + Facts"]
-    A <--> TL["Tools"]
-    TL --> DOM["Browser DOM Extractor<br/>(Brave / Chrome / Safari / Arc / Edge)"]
-    TL --> CU["Native UI Controller<br/>(JXA AX + Apple Vision OCR + Mouse/Keys)"]
-    TL --> SYS["macOS Apps, Files, Email,<br/>WhatsApp, Calendar, Spotify"]
-    A --> V["Text-to-Speech (tts.py)<br/>(Edge / ElevenLabs / OpenAI / say)"]
+```text
+ai_assiss/
+├── main.py                        # Entry point (Skydive HUD, CLI, Telegram, one-shot)
+├── .env                           # API keys + 2-model config
+└── jarvis/
+    ├── config.py                  # All settings (Model 1, Model 2, fast mode, keys)
+    ├── live_session.py            # Model 1: Gemini Live WebSocket (audio + video + act/search/delegate)
+    ├── agent.py                   # Model 2: Tool-calling Worker Agent (coding, files, email, web)
+    ├── llm.py                     # Unified OpenAI-compatible LLM & streaming client
+    ├── policy.py                  # Safety checks + audit logging (data/audit.log)
+    ├── memory.py                  # SQLite conversation & long-term memory (data/memory.db)
+    ├── interfaces/
+    │   ├── skydive_hud.py         # Floating macOS pill HUD + Virtual Cursor overlay
+    │   ├── cli.py                 # Terminal text mode (--cli)
+    │   └── telegram_bot.py        # Phone remote control (--telegram)
+    └── tools/
+        ├── ui_controller.py       # Screen inspection (DOM → Native AX → Cached OCR) & fast ui_automate
+        ├── browser_dom.py         # Fast browser DOM extraction via Apple Events
+        ├── native_ax.py           # In-process macOS Accessibility (AXUIElement) + Quartz frame hashing
+        ├── killswitch.py          # Global safety interrupt
+        ├── web.py                 # Web search & webpage reader
+        ├── system.py              # Mac apps, volume, brightness, browser control
+        ├── files.py / coding.py   # Local file & terminal/VS Code tools
+        └── email_tools.py / messaging.py / productivity.py
 ```
 
 ---
 
-## Setup (≈5 minutes)
+## 3. Quick Start
 
+### Step 1: Install & Configure
 ```bash
-cd ai_assiss
-./setup.sh                 # installs portaudio/ffmpeg, venv, requirements, creates .env
-```
-
-1. **Configure `.env`**: Set `LLM_PROVIDER` and its API key (e.g., `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`, or offline `LLM_PROVIDER=ollama` with `ollama pull qwen2.5:7b`).
-2. **Grant macOS permissions** in **System Settings → Privacy & Security**:
-   - **Accessibility** – clicking, typing, keyboard shortcuts
-   - **Screen Recording** – fallback screen inspection / OCR
-   - **Microphone** – voice commands
-   - **Automation** – allow controlling Brave/Chrome/Safari, Reminders, Calendar, Notes, Spotify, System Events
-3. **Install Native `Jarvis.app` (with custom Dock icon & Login Item auto-start)**:
-   ```bash
-   ./install_app.sh
-   ```
-
----
-
-## Run Modes
-
-```bash
+python3 -m venv .venv
 source .venv/bin/activate
-python main.py                       # 🎙 Desktop App window + Voice Mode (default)
-python main.py --notch               # 💊 Floating Mac Notch pill UI
-python main.py --cli                 # 💬 Terminal text chat mode
-python main.py --telegram            # 📱 Control your Mac remotely via Telegram
-python main.py "summarise my unread emails"   # One-shot command
+pip install -r requirements.txt
 ```
 
-### Example Commands
-- *"Open YouTube, search power elec and show results, then open a new tab and search best decision AI models"*
-- *"Open Spotify, search EDM and play the first result"*
-- *"Find the PDF about my internship offer on my laptop and summarise it"*
-- *"Summarise my unread emails and tell me which ones need a reply"*
-- *"Remind me to call mom tomorrow at 9 am"* · *"Set a timer for 15 minutes"*
-- *"WhatsApp Rahul that I'll be 10 minutes late"*
-- *"Remember that my preferred browser is Brave Browser"*
+In `.env`, you only need **one API key** (`GEMINI_API_KEY`) for the 2-model setup:
+```env
+GEMINI_API_KEY=your_key_here
+GEMINI_LIVE_MODEL=gemini-4-live
+LLM_PROVIDER=gemini
+LLM_MODEL=gemini-3.5-flash-lite
+AGENT_FAST_MODE=True
+LIVE_PUSH_TO_TALK=True
+```
+
+### Step 2: Enable macOS & Browser Permissions (Crucial for Speed!)
+1. **macOS Privacy & Security** (`System Settings → Privacy & Security`):
+   - **Screen Recording** (so Jarvis can see your screen)
+   - **Accessibility** (so Jarvis can read UI elements, click, and type)
+   - **Input Monitoring** (for Push-to-Talk `Control` key & Killswitch)
+   - **Microphone** (for voice)
+2. **Browser DOM Access (5x faster browser automation!):**
+   - In **Brave Browser** or **Google Chrome**, enable:
+     **`View → Developer → Allow JavaScript from Apple Events`**
+   - Without this, Jarvis falls back to slower screenshot OCR on web pages.
+
+### Step 3: Run Jarvis
+```bash
+python main.py                     # Default: Skydive Floating HUD + Live Voice/Screen
+python main.py --cli               # Terminal text chat mode
+python main.py "check my battery"  # One-shot terminal command
+python main.py --telegram          # Control your Mac from Telegram
+```
+*In Live Push-to-Talk mode, hold the **`Control (⌃)`** key to speak and release when done.*
 
 ---
 
-## Project Structure
+## 4. Study Roadmap — Topics to Learn to Master This Project
 
-```
-main.py                        entry point (desktop app / --notch / --cli / --telegram / one-shot)
-install_app.sh                 builds Jarvis.app bundle with custom assets/AppIcon.icns
-assets/                        app_icon.png, AppIcon.icns, screenshots, GIFs, end-to-end demo MP4
-jarvis/
-  config.py                    reads .env settings
-  llm.py                       OpenAI-compatible client (+ vision + cloud escalation)
-  agent.py                     cancelable agent loop, multi-session context, tool guards
-  prompts.py                   Jarvis persona, browser continuity rules, memory injection
-  memory.py                    SQLite persistent facts + multi-chat sessions & history
-  tools/
-    registry.py                @tool decorator → JSON schema
-    browser_dom.py             DOM-first browser inspection with exact screen (x, y) coords
-    ui_controller.py           cancelable ui_automate, DOM-first inspect_ui, JXA AX + OCR fallback
-    system.py                  smart app/browser resolution, shell, AppleScript, volume, battery
-    files.py                   Spotlight search, read PDF/DOCX/txt, write, move, copy, trash
-    web.py                     web search, read webpage, open_in_browser, YouTube, weather, news
-    email_tools.py             IMAP/SMTP email tools
-    productivity.py            Reminders, timers, Calendar, Notes
-    messaging.py               WhatsApp Desktop, iMessage, contacts lookup
-    computer.py                screenshot + vision, OCR, click_text, type_text, hotkeys
-    media.py                   Spotify / Apple Music controls
-    memory_tools.py            remember / recall / forget
-  voice/
-    stt.py                     latency-aware mic open callback + cancelable Whisper/Google STT
-    tts.py                     instant-abortable Edge / ElevenLabs / OpenAI / macOS say TTS
-    wakeword.py                openWakeWord / Porcupine wake-word listener
-  interfaces/
-    desktop_app.py             pywebview macOS desktop app + Python/JS bridge
-    web/index.html             sidebar (Chats + Memory), status orb, 4 dedicated controls
-    voice.py                   background voice worker with real mic-ready & cancel sync
-    notch_ui.py                VoiceController state machine + Mac Notch capsule
-    cli.py                     terminal chat interface
-    telegram_bot.py            Telegram remote control bot
-```
+If you want to understand every single line of Jarvis (and build AI agents like Skydive/Freefall from scratch), study these topics in order:
 
----
+### Level 1 — Core Python & Async Foundations
+1. **Python `asyncio` & Threading** (`async/await`, `asyncio.Queue`, `threading.Event`, `run_in_executor`)
+   - *Where it's used:* `live_session.py` runs 4 concurrent tasks at once (mic streaming, screen video streaming, receiving AI audio/tool calls, and playing speaker audio) without freezing.
+2. **WebSockets (`websockets` library) & Bidirectional Streaming**
+   - *Where it's used:* Keeping one persistent low-latency connection open to `gemini-4-live` instead of slow HTTP request/response cycles.
+3. **Audio PCM & Image Encoding (Base64, JPEG compression)**
+   - *Where it's used:* Streaming raw 16kHz microphone PCM audio in, playing 24kHz PCM audio out, and compressing screenshots to JPEG before sending to the model.
 
-## Safety
+### Level 2 — AI Agent & LLM Engineering
+4. **Multimodal Live APIs (Audio + Vision + Tool Calling)**
+   - *Where it's used:* Understanding how Gemini Live takes continuous audio/video frames, emits `toolCall` JSON mid-conversation, and handles **barge-in** (`interrupted` / `toolCallCancellation`).
+5. **Function Calling / Tool Calling & Agent Loops (ReAct pattern)**
+   - *Where it's used:* `agent.py` — giving an LLM JSON schemas of Python functions, executing the chosen tool, feeding the result back, and looping until done.
+6. **Streaming Token Parsing (Incremental Execution)**
+   - *Where it's used:* `ui_controller.py` & `llm.py` — reading LLM output line-by-line as tokens arrive so actions start executing before the full response finishes (the core trick behind Freefall's speed).
+7. **Prompt Engineering for Computer-Use Agents**
+   - *Where it's used:* Writing tight, unambiguous system prompts with atomic DSL commands (`click @"target"`, `select @"target" "text"`) so models don't hallucinate coordinates or loop forever.
 
-`CONFIRM_MODE=dangerous` (default) asks before running shell commands, AppleScript, sending emails/messages,
-writing/moving/trashing files, and power actions. Telegram obeys only user IDs listed in `TELEGRAM_ALLOWED_USER_IDS`.
-Keep `.env` private (it is excluded by `.gitignore`).
+### Level 3 — macOS Computer-Use Internals
+8. **macOS Accessibility API (`AXUIElement` / PyObjC)**
+   - *Where it's used:* `native_ax.py` — reading buttons, text fields, and coordinates directly from macOS in ~20ms without needing OCR.
+9. **Browser Automation via AppleScript / JavaScript (`browser_dom.py`)**
+   - *Where it's used:* Extracting real HTML DOM interactive elements (`<input>`, `<button>`, `<a>`) from Chrome/Brave/Safari in milliseconds.
+10. **Quartz (`CGEvent`, `CGWindowListCreateImage`) & Apple Vision OCR**
+    - *Where it's used:* Fast in-memory screen capture, frame-delta hashing (skipping unchanged frames), simulating mouse/keyboard events, and fallback OCR when an app doesn't expose Accessibility/DOM.
+11. **Native macOS UI with AppKit / PyObjC (`skydive_hud.py`)**
+    - *Where it's used:* Building the borderless floating pill HUD and transparent click-through Virtual Cursor overlay on macOS.
+12. **Agent Safety & Guardrails (`policy.py`, `killswitch.py`)**
+    - *Where it's used:* Preventing accidental purchases/deletions, audit logging every tool call, and providing an instant hardware killswitch.

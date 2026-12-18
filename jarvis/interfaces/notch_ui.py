@@ -1,10 +1,4 @@
-"""Mac Notch & Menu Bar button UI for Jarvis Voice Assistant.
-
-Provides:
-- A sleek floating notch capsule right at the MacBook notch.
-- A menu bar companion item.
-- Thread-safe VoiceController for pause/resume and instant order capture.
-"""
+"""Mac notch capsule + menu bar companion UI and thread-safe VoiceController."""
 from __future__ import annotations
 
 import subprocess
@@ -16,7 +10,6 @@ import AppKit
 import objc
 from PyObjCTools import AppHelper
 
-from ..config import Config
 from ..voice import tts
 
 
@@ -36,6 +29,7 @@ class VoiceController:
     STATE_THINKING = "thinking"
     STATE_SPEAKING = "speaking"
     STATE_CONFIRM = "confirm"
+    STATE_MCQ = "mcq"
 
     def __init__(self) -> None:
         self.state: str = self.STATE_OPENING_MIC
@@ -47,13 +41,71 @@ class VoiceController:
         self._stop_event = threading.Event()
         self._wake_interrupt = threading.Event()
         self._mic_cancel = threading.Event()
+        self._confirm_cancel = threading.Event()
+        self._mcq_event = threading.Event()  # set = waiting for MCQ click submission (mic suppressed)
+        self._busy_event = threading.Event()  # set = typed/MCQ command is actively running
         self._listeners: list[Callable[[str, str], None]] = []
         self._msg_listeners: list[Callable[[str, str], None]] = []
         self.agent_lock = threading.Lock()  # serialises voice + typed requests
         self.on_stop: Callable[[], None] | None = None
 
+    def is_busy(self) -> bool:
+        return self._busy_event.is_set()
+
+    def set_busy(self, active: bool) -> None:
+        with self._lock:
+            if active:
+                self._busy_event.set()
+                self._mic_cancel.set()
+                self._wake_interrupt.set()
+            else:
+                self._busy_event.clear()
+                if self._pause_event.is_set() and not self._stop_event.is_set() and not self._mcq_event.is_set():
+                    self._mic_cancel.clear()
+
+    def wait_while_busy(self) -> bool:
+        """Block while a typed/MCQ command is running. Returns True if stopped."""
+        while self._busy_event.is_set():
+            if self._stop_event.is_set() or not self._pause_event.is_set():
+                return self._stop_event.is_set()
+            time.sleep(0.1)
+        return self._stop_event.is_set()
+
+    def is_waiting_for_mcq(self) -> bool:
+        return self._mcq_event.is_set()
+
+    def set_mcq_waiting(self, active: bool, text: str = "📋 Select options above") -> None:
+        with self._lock:
+            if active:
+                self._mcq_event.set()
+                self._mic_cancel.set()
+                self._wake_interrupt.set()
+                if self._pause_event.is_set() and not self._stop_event.is_set():
+                    self.state = self.STATE_MCQ
+                    self.status_text = text
+            else:
+                self._mcq_event.clear()
+                if self._pause_event.is_set() and not self._stop_event.is_set():
+                    if not self._busy_event.is_set():
+                        self._mic_cancel.clear()
+                    if self.state == self.STATE_MCQ:
+                        self.state = self.STATE_OPENING_MIC
+                        self.status_text = "⏳ Opening mic..."
+        self._notify()
+
+    def wait_while_mcq(self) -> bool:
+        """Block while an MCQ card is awaiting user clicks. Returns True if stopped."""
+        while self._mcq_event.is_set():
+            if self._stop_event.is_set() or not self._pause_event.is_set():
+                return self._stop_event.is_set()
+            time.sleep(0.15)
+        return self._stop_event.is_set()
+
     def get_mic_cancel_event(self) -> threading.Event:
         return self._mic_cancel
+
+    def get_confirm_cancel_event(self) -> threading.Event:
+        return self._confirm_cancel
 
     def subscribe_messages(self, callback: Callable[[str, str], None]) -> None:
         with self._lock:
@@ -118,7 +170,9 @@ class VoiceController:
             self.state = self.STATE_PAUSED
             self.status_text = "🎙️ Mic Off"
             self._pause_event.clear()
+            self._mcq_event.clear()
             self._mic_cancel.set()
+            self._confirm_cancel.set()
             self._wake_interrupt.set()
         tts.stop()
         _chime("Bottle")
@@ -128,7 +182,9 @@ class VoiceController:
         with self._lock:
             self.state = self.STATE_OPENING_MIC
             self.status_text = "⏳ Opening mic..."
+            self._mcq_event.clear()
             self._mic_cancel.clear()
+            self._confirm_cancel.clear()
             self._pause_event.set()
             self._immediate_listen_event.set()
             self._wake_interrupt.set()
@@ -176,7 +232,10 @@ class VoiceController:
     def request_stop(self) -> None:
         with self._lock:
             self._stop_event.set()
+            self._mcq_event.clear()
+            self._busy_event.clear()
             self._mic_cancel.set()
+            self._confirm_cancel.set()
             self._pause_event.set()
             self._wake_interrupt.set()
         tts.stop()
@@ -247,6 +306,9 @@ class NotchPillView(AppKit.NSView):
             stroke_width = 1.8
         elif self._state == VoiceController.STATE_CONFIRM:
             stroke_color = AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(1.0, 0.84, 0.0, 0.95)  # yellow
+            stroke_width = 1.8
+        elif self._state == VoiceController.STATE_MCQ:
+            stroke_color = AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.95)  # sky cyan
             stroke_width = 1.8
         else:
             # Listening

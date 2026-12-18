@@ -62,7 +62,7 @@ def _find_color_buttons(
                     visited[ny, nx] = True
                     q.append((ny, nx))
 
-        if count < 12:
+        if count < 6:
             continue
 
         bw_px = max_x - min_x + 1
@@ -76,7 +76,7 @@ def _find_color_buttons(
             continue
 
         fill_ratio = count / float(bw_px * bh_px)
-        if fill_ratio < 0.45:
+        if fill_ratio < 0.35:
             continue
 
         # Check center patch for dark/white play-triangle contrast inside the colored button
@@ -95,7 +95,21 @@ def _find_color_buttons(
 
         pt_x = max(0, min(screen_w, round(((min_x + max_x) / 2.0) * sx)))
         pt_y = max(0, min(screen_h, round(((min_y + max_y) / 2.0) * sy)))
-        found.append((count, {"role": "icon", "label": label, "x": pt_x, "y": pt_y}))
+        max_dim = max(bw_pt, bh_pt)
+        if max_dim <= 26:
+            size_label = "Small play button"
+        elif max_dim >= 34:
+            size_label = "Large play button (playlist/header)"
+        else:
+            size_label = label
+        found.append((count, {
+            "role": "icon",
+            "label": size_label,
+            "x": pt_x,
+            "y": pt_y,
+            "w": round(bw_pt),
+            "h": round(bh_pt),
+        }))
 
     found.sort(key=lambda item: item[0], reverse=True)
     return found
@@ -105,7 +119,7 @@ def detect_icons(
     image_path: str,
     screen_w: int,
     screen_h: int,
-    max_icons: int = 8,
+    max_icons: int = 20,
     offset_x: int = 0,
     offset_y: int = 0,
     window_crop: bool = False,
@@ -122,7 +136,7 @@ def detect_icons(
         if orig_w <= 0 or orig_h <= 0:
             return []
 
-        max_w = 640
+        max_w = 1280
         if orig_w > max_w:
             iw = max_w
             ih = max(1, round(orig_h * (max_w / float(orig_w))))
@@ -146,23 +160,30 @@ def detect_icons(
         green_mask = in_app & (g >= 145) & ((g - r) >= 45) & ((g - b) >= 35)
         green_hits = _find_color_buttons(
             rgb, green_mask, screen_w, screen_h, iw, ih,
-            label="Play button", min_w=24, max_w=95, min_h=24, max_h=95, min_ratio=0.7, max_ratio=1.4,
+            label="Play button", min_w=12, max_w=95, min_h=12, max_h=95, min_ratio=0.7, max_ratio=1.4,
         )
 
         # Red/pink media Play button (YouTube / Apple Music)
         red_mask = in_app & (r >= 185) & ((r - g) >= 90) & ((r - b) >= 70)
         red_hits = _find_color_buttons(
             rgb, red_mask, screen_w, screen_h, iw, ih,
-            label="Play button", min_w=28, max_w=110, min_h=20, max_h=85, min_ratio=0.7, max_ratio=2.2,
+            label="Play button", min_w=12, max_w=110, min_h=12, max_h=85, min_ratio=0.7, max_ratio=2.2,
         )
 
         icons: list[dict] = []
         for _, item in green_hits + red_hits:
             gx = item["x"] + int(offset_x)
             gy = item["y"] + int(offset_y)
-            if any(abs(ex["x"] - gx) <= 24 and abs(ex["y"] - gy) <= 24 for ex in icons):
+            if any(abs(ex["x"] - gx) <= 14 and abs(ex["y"] - gy) <= 14 for ex in icons):
                 continue
-            icons.append({"role": "icon", "label": item["label"], "x": gx, "y": gy})
+            icons.append({
+                "role": "icon",
+                "label": item["label"],
+                "x": gx,
+                "y": gy,
+                "w": item.get("w", 0),
+                "h": item.get("h", 0),
+            })
             if len(icons) >= max_icons:
                 break
         return icons

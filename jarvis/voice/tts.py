@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 
 import requests
 
@@ -14,6 +15,8 @@ from ..config import Config
 _current: subprocess.Popen | None = None
 _lock = threading.Lock()
 _aborted = threading.Event()
+_speaking = threading.Event()
+_last_spoke_end: float = 0.0
 
 
 def _clean(text: str) -> str:
@@ -25,18 +28,41 @@ def _clean(text: str) -> str:
     return re.sub(r"[*_#`>|]", "", text).strip()
 
 
+def wait_until_silent(cooldown: float = 0.35, timeout: float = 15.0) -> None:
+    """Block until any active TTS finishes AND `cooldown` seconds of post-speech silence elapse."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while _speaking.is_set() and time.monotonic() < deadline:
+        time.sleep(0.04)
+    if cooldown > 0:
+        with _lock:
+            end_ts = _last_spoke_end
+        if end_ts > 0:
+            rem = (end_ts + float(cooldown)) - time.monotonic()
+            if rem > 0:
+                time.sleep(min(rem, 1.5))
+
+
 def _play(path: str) -> None:
-    global _current
+    global _current, _last_spoke_end
     with _lock:
         if _aborted.is_set():
             return
+        _speaking.set()
         proc = subprocess.Popen(["afplay", path])
         _current = proc
-    proc.wait()
+    try:
+        proc.wait()
+    finally:
+        with _lock:
+            if _current is proc:
+                _current = None
+            _last_spoke_end = time.monotonic()
+            _speaking.clear()
 
 
 def stop() -> None:
     """Immediately stop any active or pending speech output."""
+    global _last_spoke_end
     _aborted.set()
     with _lock:
         proc = _current
@@ -49,17 +75,28 @@ def stop() -> None:
                 proc.kill()
             except Exception:
                 pass
+    with _lock:
+        _last_spoke_end = time.monotonic()
+        _speaking.clear()
 
 
 def _say(text: str) -> None:
-    global _current
+    global _current, _last_spoke_end
     voice = Config.SAY_VOICE
     with _lock:
         if _aborted.is_set():
             return
+        _speaking.set()
         proc = subprocess.Popen(["say", "-r", str(Config.TTS_RATE)] + (["-v", voice] if voice else []) + [text])
         _current = proc
-    proc.wait()
+    try:
+        proc.wait()
+    finally:
+        with _lock:
+            if _current is proc:
+                _current = None
+            _last_spoke_end = time.monotonic()
+            _speaking.clear()
 
 
 def _edge(text: str) -> None:

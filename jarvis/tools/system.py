@@ -15,7 +15,7 @@ from pathlib import Path
 import psutil
 
 from .. import llm
-from .mac import osascript, q, sh
+from .mac import osascript, q, sh, shell, set_cwd
 from .registry import tool
 
 APP_DIRS = [
@@ -412,26 +412,6 @@ def _wait_for_front_app(expected_name: str, timeout: float = 4.0) -> bool:
     return False
 
 
-def _send_hotkey(keys: list[str]) -> None:
-    try:
-        import pyautogui
-        pyautogui.hotkey(*keys, interval=0.05)
-    except Exception:
-        mods = []
-        key = keys[-1]
-        for k in keys[:-1]:
-            if k == "command":
-                mods.append("command down")
-            elif k == "option":
-                mods.append("option down")
-            elif k == "shift":
-                mods.append("shift down")
-            elif k == "ctrl":
-                mods.append("control down")
-        using = " using {" + ", ".join(mods) + "}" if mods else ""
-        osascript(f'tell application "System Events" to keystroke "{key}"{using}')
-
-
 @tool("Search inside any macOS application or website universally by opening it and inspecting its live UI to find the search bar and submit the query.",
       {"app_name": "App or website name (e.g. 'Spotify', 'Notion', 'Notes', 'YouTube', 'Brave', 'VS Code')", "query": "Search query"},
       category="system")
@@ -466,10 +446,23 @@ def list_running_apps() -> str:
     return f"Frontmost: {front}\nRunning: {apps}"
 
 
-@tool("Run a shell (zsh) command on the Mac and return its output. Use for anything not covered by other tools.",
+@tool("Run a shell (zsh) command on the Mac and return its output plus the resulting working directory. "
+      "The working directory persists between calls, so a plain `cd DIR` carries over to the next command. "
+      "You can also chain `cd DIR && CMD` in one call. Use for anything not covered by other tools.",
       {"command": "The shell command", "timeout": "Seconds before giving up"}, dangerous=True, category="system")
 def run_shell(command: str, timeout: int = 120) -> str:
-    return sh(command, timeout=timeout)
+    return shell(command, timeout=timeout)
+
+
+@tool("Change the persistent shell working directory (like `cd`). Subsequent run_shell calls start here. "
+      "Use this to navigate into a project folder before building or running.",
+      {"path": "Directory to switch into (supports ~)"}, category="system")
+def set_directory(path: str) -> str:
+    target = os.path.realpath(os.path.expanduser(str(path).strip()))
+    if not os.path.isdir(target):
+        return f"Error: directory not found: {path}"
+    resolved = set_cwd(target)
+    return f"[cwd: {resolved}]"
 
 
 @tool("Run an AppleScript snippet to automate any scriptable Mac app (Finder, Safari, Mail, Notes, Music, System Events...).",

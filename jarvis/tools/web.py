@@ -17,59 +17,124 @@ UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/53
 
 _AD_HOSTS = ("bing.com/aclick", "googleadservices.com", "doubleclick.net")
 
+_DAY_RE = re.compile(r"\b(?:today|past\s+24\s*hours?|last\s+24\s*hours?|24\s*hrs?)\b", re.I)
+_WEEK_RE = re.compile(
+    r"\b(?:past\s+(?:7\s*days?|week)|last\s+(?:7\s*days?|week)|this\s+week|"
+    r"recent(?:ly)?|latest|currently|right\s+now|news|past\s+few\s+days?|this\s+month|202[56])\b",
+    re.I,
+)
 
-@tool("Search the internet for up-to-date information. Returns titles, URLs and snippets.",
-      {"query": "Search query", "max_results": "Number of results"}, category="web")
-def web_search(query: str, max_results: int = 6) -> str:
-    limit = max(1, min(int(max_results or 6), 6))
+
+def _detect_recency(text: str) -> str:
+    """Detect requested time window ('day', 'week', or '') from query text."""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if _DAY_RE.search(t):
+        return "day"
+    if _WEEK_RE.search(t):
+        return "week"
+    return ""
+
+
+def _ddgs_items_to_lines(items: list[dict], seen_urls: set[str], limit: int) -> list[str]:
+    lines: list[str] = []
+    for x in items:
+        if len(lines) >= limit:
+            break
+        u = str(x.get("url") or x.get("href") or "").strip()
+        if not u or u in seen_urls or any(ad in u.lower() for ad in _AD_HOSTS):
+            continue
+        seen_urls.add(u)
+        title = str(x.get("title") or "").strip()
+        date = str(x.get("date") or "").strip()
+        snippet = str(x.get("body") or x.get("content") or "").strip()[:240]
+        head = f"- [{date}] {title}" if date else f"- {title}"
+        lines.append(f"{head}\n  {u}\n  {snippet}")
+    return lines
+
+
+def live_search_bundle(query: str, max_results: int = 6, recency: str = "") -> str:
+    """Strictly live web + news search (never falls back to static LLM memory)."""
+    limit = max(1, min(int(max_results or 6), 8))
+    eff_recency = (recency or "").strip().lower() or _detect_recency(query)
+    if eff_recency not in ("day", "week", "month"):
+        eff_recency = ""
+
     if Config.TAVILY_API_KEY:
         try:
-            r = requests.post("https://api.tavily.com/search", timeout=30, json={
-                "api_key": Config.TAVILY_API_KEY, "query": query, "max_results": limit, "include_answer": True})
-            data = r.json()
-            out = [f"Answer: {data.get('answer')}"] if data.get("answer") else []
-            out += [f"- {x['title']}\n  {x['url']}\n  {x['content'][:220]}" for x in data.get("results", [])]
-            return "\n".join(out) or "No results found."
+            payload: dict = {
+                "api_key": Config.TAVILY_API_KEY,
+                "query": query,
+                "max_results": limit,
+                "include_answer": True,
+            }
+            if eff_recency:
+                payload["time_range"] = eff_recency
+                if eff_recency in ("day", "week"):
+                    payload["topic"] = "news"
+            r = requests.post("https://api.tavily.com/search", timeout=25, json=payload)
+            if r.ok:
+                data = r.json()
+                out = [f"Answer: {data.get('answer')}"] if data.get("answer") else []
+                for x in data.get("results", []):
+                    pub = f"[{x.get('published_date')}] " if x.get("published_date") else ""
+                    out.append(f"- {pub}{x.get('title', '')}\n  {x.get('url', '')}\n  {str(x.get('content', ''))[:240]}")
+                if out:
+                    return "\n".join(out)
         except Exception:
             pass
+
     from ddgs import DDGS
-    results = []
-    try:
-        results = DDGS().text(query, max_results=limit + 3) or []
-    except Exception:
-        results = []
-    if not results and len((query or "").split()) > 6:
-        short_q = " ".join((query or "").split()[:6])
-        try:
-            results = DDGS().text(short_q, max_results=limit + 3) or []
-        except Exception:
-            results = []
-    cleaned = [
-        x for x in results
-        if x.get("href") and not any(ad in str(x["href"]).lower() for ad in _AD_HOSTS)
-    ][:limit]
-    if cleaned:
-        return "\n".join(f"- {x.get('title', '')}\n  {x['href']}\n  {str(x.get('body', ''))[:220]}" for x in cleaned)
+
+    tl = {"day": "d", "week": "w", "month": "m"}.get(eff_recency)
+    seen_urls: set[str] = set()
+    lines: list[str] = []
+
+    def _run_ddg(q_str: str, timelimit: str | None) -> None:
+        ddg = DDGS()
+        if eff_recency in ("day", "week") or "news" in (q_str or "").lower():
+            try:
+                news_hits = ddg.news(q_str, timelimit=timelimit, max_results=limit) or []
+                lines.extend(_ddgs_items_to_lines(news_hits, seen_urls, max(1, limit - len(lines))))
+            except Exception:
+                pass
+        if len(lines) < limit:
+            try:
+                text_hits = ddg.text(q_str, timelimit=timelimit, max_results=limit + 3) or []
+                lines.extend(_ddgs_items_to_lines(text_hits, seen_urls, max(1, limit - len(lines))))
+            except Exception:
+                pass
+
+    _run_ddg(query, tl)
+    if not lines and len((query or "").split()) > 6:
+        _run_ddg(" ".join((query or "").split()[:6]), tl)
+    if not lines and tl is not None:
+        _run_ddg(query, None)
+
+    return "\n".join(lines[:limit])
+
+
+@tool(
+    "Search the live internet for up-to-date information and recent news. Returns dates, titles, URLs and snippets.",
+    {
+        "query": "Search query",
+        "max_results": "Number of results (1-8, default 6)",
+        "recency": "Optional recency filter: day | week | month (auto-detected from query if blank)",
+    },
+    category="web",
+)
+def web_search(query: str, max_results: int = 6, recency: str = "") -> str:
+    live = live_search_bundle(query, max_results=max_results, recency=recency)
+    if live:
+        return live
     try:
         from .. import llm
         if llm.qa_ready():
-            reply = llm.chat(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Web search returned no direct results. Provide a concise factual answer with up to 4 "
-                            "well-known official https:// URLs relevant to the query."
-                        ),
-                    },
-                    {"role": "user", "content": query},
-                ],
-                tools=None,
-                use_qa=True,
-            )
-            txt = (getattr(reply, "content", "") or "").strip()
-            if txt:
-                return f"[Gemini fallback for '{query}']\n{txt}"
+            grounded = llm.gemini_grounded_search(query, recency_hint=recency or _detect_recency(query))
+            if grounded and grounded.get("text"):
+                urls_txt = "\n".join(f"- {u['title']}: {u['url']}" for u in (grounded.get("urls") or []))
+                return f"[Gemini Google Search for '{query}']\n{grounded['text']}" + (f"\n\nSources:\n{urls_txt}" if urls_txt else "")
     except Exception:
         pass
     return "No results found."
@@ -197,24 +262,6 @@ def open_urls_in_browser(urls: list[str], browser: str = "", new_window: bool = 
     if app:
         osascript(f'tell application "{app}" to activate')
     return f"Opened {len(clean_urls)} URLs in {app}: " + ", ".join(clean_urls)
-
-
-def play_on_youtube(query: str) -> str:
-    browser = _preferred_browser()
-    search_url = "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
-    url = search_url
-    try:
-        html = requests.get(search_url, headers=UA, timeout=12).text
-        ids = re.findall(r'"videoId":"([\w-]{11})"', html)
-        if ids:
-            url = f"https://www.youtube.com/watch?v={ids[0]}"
-    except Exception:
-        pass
-    subprocess.run(["open"] + (["-a", browser] if browser else []) + [url])
-    if browser:
-        osascript(f'tell application "{browser}" to activate')
-    label = "video" if "watch?v=" in url else "search results"
-    return f"Opened YouTube {label} ({url})" + (f" in {browser}." if browser else ".")
 
 
 @tool("Get current weather and forecast for a location.", {"location": "City name; empty = user's default"}, category="web")

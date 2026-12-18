@@ -59,6 +59,8 @@ class Bridge:
         if not text:
             return
         my_seq = self._next_run_seq()
+        self._c.set_busy(True)
+        self._c.set_mcq_waiting(False)
         self._agent.cancel()
         tts.stop()
         threading.Thread(target=self._run_typed, args=(text, speak, my_seq), daemon=True).start()
@@ -70,26 +72,36 @@ class Bridge:
         cancelled = False
         last_ran_tools = False
         last_failed = False
+        has_mcq = False
         answer = ""
         try:
-            with self._c.agent_lock:
-                if run_seq != self._run_seq:
-                    return
-                answer = self._agent.run(text)
-                cancelled = self._agent.last_cancelled
-                last_ran_tools = self._agent.last_ran_tools
-                last_failed = self._agent.last_failed
-        except Exception as e:  # noqa: BLE001
-            answer = f"Sorry, something went wrong: {e}"
-        if run_seq != self._run_seq:
+            try:
+                with self._c.agent_lock:
+                    if run_seq != self._run_seq:
+                        return
+                    answer = self._agent.run(text)
+                    cancelled = self._agent.last_cancelled
+                    last_ran_tools = self._agent.last_ran_tools
+                    last_failed = self._agent.last_failed
+            except Exception as e:  # noqa: BLE001
+                answer = f"Sorry, something went wrong: {e}"
+            if run_seq != self._run_seq:
+                return
+            has_mcq = "[[JARVIS_MCQ:" in (answer or "")
+            if not cancelled:
+                self._c.emit_message("assistant", answer)
+                if has_mcq:
+                    self._c.set_mcq_waiting(True, "📋 Pick options above")
+                elif speak and (not last_ran_tools or last_failed):
+                    self._c.set_speaking("🔊 Speaking...")
+                    tts.speak(answer)
+            self._app.set_busy(False)
+            self._app.refresh_sessions()
+        finally:
+            if run_seq == self._run_seq:
+                self._c.set_busy(False)
+        if run_seq != self._run_seq or (has_mcq and not cancelled):
             return
-        if not cancelled:
-            self._c.emit_message("assistant", answer)
-            if speak and (not last_ran_tools or last_failed):
-                self._c.set_speaking("🔊 Speaking...")
-                tts.speak(answer)
-        self._app.set_busy(False)
-        self._app.refresh_sessions()
         if not self._c.is_paused() and not self._c.is_stopped():
             self._c.set_opening_mic("⏳ Opening mic...")
         elif self._c.is_paused():
@@ -98,9 +110,6 @@ class Bridge:
     def toggle_mic(self) -> dict:
         self._c.toggle_pause()
         return {"state": self._c.state, "status": self._c.status_text}
-
-    def toggle_pause(self) -> dict:
-        return self.toggle_mic()
 
     def stop_command(self) -> dict:
         self._next_run_seq()
@@ -114,18 +123,6 @@ class Bridge:
             self._c.set_opening_mic("⏳ Opening mic...")
         return {"state": self._c.state, "status": self._c.status_text}
 
-    def stop_and_listen(self) -> dict:
-        self._next_run_seq()
-        self._agent.cancel()
-        tts.stop()
-        self._app.set_busy(False)
-        self._c.emit_message("system", "Stopped — listening for your next command.")
-        self._c.resume()
-        return {"state": self._c.state, "status": self._c.status_text}
-
-    def listen_now(self) -> None:
-        self._c.resume()
-
     def stop_speaking(self) -> dict:
         tts.stop()
         if self._c.state == VoiceController.STATE_SPEAKING:
@@ -136,9 +133,6 @@ class Bridge:
         return {"state": self._c.state, "status": self._c.status_text}
 
     # ---- Sessions -----------------------------------------------------
-    def list_sessions(self) -> list[dict]:
-        return memory.list_sessions()
-
     def create_session(self) -> dict:
         sess = memory.create_session("New Chat")
         self._agent.load_session(sess["id"])
@@ -265,7 +259,16 @@ class DesktopApp:
 
     def _on_agent_event(self, kind: str, data: dict) -> None:
         if kind == "plan" and data.get("steps"):
-            self._js("addMessage", "system", "Plan: " + " → ".join(data["steps"][:5]))
+            steps = data["steps"]
+            current = data.get("current", 0)
+            total = len(steps)
+            if current and current < total:
+                head = f"Plan ({current}/{total} done) → now: {steps[current]}"
+            elif current >= total:
+                head = f"Plan complete ({total}/{total})"
+            else:
+                head = "Plan: " + " → ".join(steps[:6])
+            self._js("addMessage", "system", head)
         elif kind == "tool_call":
             self._js("addMessage", "tool", f"{data['name']}({data.get('summary', '')})")
 
@@ -297,6 +300,33 @@ class DesktopApp:
         self._apply_mac_app_icon()
         self.controller.subscribe(lambda s, t: self._js("setState", s, t))
         self.controller.subscribe_messages(self._on_controller_message)
+        try:
+            from ..tools import killswitch, screen_watcher, ui_controller
+            from ..voice import live_stt
+
+            killswitch.register_callback(self.agent.cancel)
+            killswitch.register_callback(ui_controller.cancel_ui_automation)
+            killswitch.register_callback(tts.stop)
+            killswitch.start()
+            screen_watcher.start()
+            live_stt.preload_partial_model()
+        except Exception:
+            pass
+        # Pre-warm local Ollama/MLX fallback model in background so it responds in ~180ms when needed
+        def _warm_local_llm() -> None:
+            try:
+                from .. import llm
+                if Config.LLM_FALLBACK_PROVIDER in ("ollama", "mlx"):
+                    fb = llm.fallback_client()
+                    if fb is not None:
+                        fb.chat.completions.create(
+                            model=Config.LLM_FALLBACK_MODEL,
+                            messages=[{"role": "user", "content": "ok"}],
+                            max_tokens=1,
+                        )
+            except Exception:
+                pass
+        threading.Thread(target=_warm_local_llm, name="jarvis-warm-llm", daemon=True).start()
         productivity.on_timer_fire.append(
             lambda msg: (
                 self.controller.emit_message("assistant", msg),

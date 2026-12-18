@@ -5,3 +5,7 @@ contacts.json
 __pycache__/
 *.pyc
 .DS_Store
+.ruff_cache/
+.commandcode/
+.pytest_cache/
+*.log

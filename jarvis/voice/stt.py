@@ -1,11 +1,4 @@
-"""Speech-to-text: record from the microphone and transcribe.
-
-Engines:
-  whisper_mlx   - Apple Silicon GPU-accelerated Whisper via mlx-whisper (fast, offline, accurate)
-  whisper_local - CPU Whisper via faster-whisper (offline)
-  groq / openai - Cloud Whisper API
-  google        - Free Google Web Speech API fallback
-"""
+"""Speech-to-text: microphone capture and transcription via whisper_mlx, whisper_local, groq/openai, or Google."""
 from __future__ import annotations
 
 import io
@@ -20,10 +13,10 @@ import speech_recognition as sr
 from ..config import Config
 
 _rec = sr.Recognizer()
-# Fine-tuned for natural speaking pace without cutting off mid-sentence
-_rec.pause_threshold = 1.8           # Tolerate natural mid-sentence pauses before ending phrase
-_rec.phrase_threshold = 0.2          # Start capturing quickly on speech onset
-_rec.non_speaking_duration = 0.55    # Trailing silence buffer
+# Snappy Freefall/Skydive-style endpointing while tolerating natural speech
+_rec.pause_threshold = Config.STT_PAUSE_THRESHOLD  # Default 0.95s (was 1.8s)
+_rec.phrase_threshold = 0.15                       # Start capturing quickly on speech onset
+_rec.non_speaking_duration = 0.35                  # Tight trailing silence buffer (was 0.55s)
 _rec.energy_threshold = 280          # Base microphone sensitivity
 _rec.dynamic_energy_threshold = True # Adapt to room acoustics
 _rec.dynamic_energy_ratio = 1.5
@@ -45,8 +38,12 @@ _HALLUCINATIONS = {
 }
 
 
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
 def _clean_transcript(text: str) -> str:
-    t = re.sub(r"\s+", " ", (text or "")).strip()
+    t = _normalize(text)
     if t.lower() in _HALLUCINATIONS:
         return ""
     return t
@@ -87,69 +84,79 @@ def preload() -> None:
         threading.Thread(target=_warm_local, daemon=True).start()
 
 
-def calibrate(duration: float = 0.5) -> None:
-    """Calibrate microphone for ambient noise in the room."""
-    global _calibrated
-    try:
-        with sr.Microphone() as src:
-            _rec.adjust_for_ambient_noise(src, duration=duration)
-            _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
-            _calibrated = True
-    except Exception:
-        pass
-
-
 def listen(
     timeout: float = 7,
     phrase_limit: float = 60,
     on_ready: Callable[[], None] | None = None,
     cancel_event: threading.Event | None = None,
+    keep_short: bool = False,
 ) -> str:
     """Record one utterance and return its transcript ('' on silence or cancellation).
 
     `on_ready` is invoked only after the microphone stream is open and calibrated.
+    `keep_short` preserves short one-word answers (e.g. "ok", "yes") that the
+    hallucination filter would otherwise discard — used for permission prompts.
     """
     global _calibrated
     if cancel_event and cancel_event.is_set():
         return ""
     # Prevent dynamic_energy_threshold from drifting so high that normal speech is ignored
     _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
-    with sr.Microphone() as src:
-        if cancel_event and cancel_event.is_set():
-            return ""
-        if not _calibrated:
-            _rec.adjust_for_ambient_noise(src, duration=0.4)
-            _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
-            _calibrated = True
-        if cancel_event and cancel_event.is_set():
-            return ""
-        if on_ready is not None:
-            try:
-                on_ready()
-            except Exception:
-                pass
-        deadline = time.monotonic() + max(0.5, float(timeout))
-        audio = None
-        while True:
+
+    saved_pause = _rec.pause_threshold
+    saved_phrase = _rec.phrase_threshold
+    saved_energy = _rec.dynamic_energy_ratio
+    saved_threshold = _rec.energy_threshold
+    if keep_short:
+        # One-word answers ("yes"/"no"/"ok") end almost immediately — snap the
+        # phrase endpoint while keeping energy threshold guarded against room hum.
+        _rec.pause_threshold = 0.7
+        _rec.phrase_threshold = 0.1
+        _rec.dynamic_energy_ratio = 1.2
+        _rec.energy_threshold = max(_MIN_ENERGY, min(saved_threshold, 350))
+    try:
+        with sr.Microphone() as src:
             if cancel_event and cancel_event.is_set():
                 return ""
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not _calibrated:
+                _rec.adjust_for_ambient_noise(src, duration=0.4)
+                _rec.energy_threshold = max(_MIN_ENERGY, min(_rec.energy_threshold, _MAX_ENERGY))
+                _calibrated = True
+            if cancel_event and cancel_event.is_set():
                 return ""
-            slice_timeout = min(remaining, 1.5) if cancel_event is not None else remaining
-            try:
-                audio = _rec.listen(src, timeout=slice_timeout, phrase_time_limit=phrase_limit)
-                break
-            except sr.WaitTimeoutError:
-                if cancel_event is None:
+            if on_ready is not None:
+                try:
+                    on_ready()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            audio = None
+            while True:
+                if cancel_event and cancel_event.is_set():
                     return ""
-                continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                slice_timeout = min(remaining, 1.5) if cancel_event is not None else remaining
+                try:
+                    audio = _rec.listen(src, timeout=slice_timeout, phrase_time_limit=phrase_limit)
+                    break
+                except sr.WaitTimeoutError:
+                    if cancel_event is None:
+                        return ""
+                    continue
+    finally:
+        if keep_short:
+            _rec.pause_threshold = saved_pause
+            _rec.phrase_threshold = saved_phrase
+            _rec.dynamic_energy_ratio = saved_energy
+            _rec.energy_threshold = saved_threshold
     if audio is None or (cancel_event and cancel_event.is_set()):
         return ""
-    return transcribe(audio)
+    return transcribe(audio, keep_short=keep_short)
 
 
-def _transcribe_whisper_local(audio: sr.AudioData, lang_code: str) -> str:
+def _transcribe_whisper_local(audio: sr.AudioData, lang_code: str, keep_short: bool = False) -> str:
     global _whisper
     from faster_whisper import WhisperModel
     samples = _audio_to_float32(audio)
@@ -162,14 +169,19 @@ def _transcribe_whisper_local(audio: sr.AudioData, lang_code: str) -> str:
         language=lang_code,
         vad_filter=True,
         condition_on_previous_text=False,
-        initial_prompt=f"{Config.ASSISTANT_NAME}, {Config.USER_NAME}, Spotify, YouTube, WhatsApp, Chrome, Brave, VS Code, Terminal, Reminders, Calendar.",
+        initial_prompt=f"{Config.ASSISTANT_NAME}, {Config.USER_NAME}, Ghostty, Spotify, YouTube, WhatsApp, Chrome, Brave, VS Code, Terminal, Reminders, Calendar, new tab, split view.",
     )
-    return _clean_transcript(" ".join(s.text for s in segs))
+    text = " ".join(s.text for s in segs)
+    return _normalize(text) if keep_short else _clean_transcript(text)
 
 
-def transcribe(audio: sr.AudioData) -> str:
+def transcribe(audio: sr.AudioData, keep_short: bool = False) -> str:
     eng = Config.STT_ENGINE
     lang_code = (Config.STT_LANGUAGE or "en")[:2]
+
+    def _finish(raw: str) -> str:
+        return _normalize(raw) if keep_short else _clean_transcript(raw)
+
     try:
         if eng == "whisper_mlx":
             import mlx_whisper
@@ -185,10 +197,10 @@ def transcribe(audio: sr.AudioData) -> str:
                     condition_on_previous_text=False,
                     no_speech_threshold=0.6,
                 )
-            return _clean_transcript(res.get("text", ""))
+            return _finish(res.get("text", ""))
 
         if eng == "whisper_local":
-            return _transcribe_whisper_local(audio, lang_code)
+            return _transcribe_whisper_local(audio, lang_code, keep_short=keep_short)
 
         if eng in ("openai", "groq"):
             samples = _audio_to_float32(audio)
@@ -200,7 +212,7 @@ def transcribe(audio: sr.AudioData) -> str:
                     cli = OpenAI(api_key=Config.GROQ_API_KEY, base_url="https://api.groq.com/openai/v1")
                     f = io.BytesIO(audio.get_wav_data())
                     f.name = "speech.wav"
-                    return _clean_transcript(
+                    return _finish(
                         cli.audio.transcriptions.create(
                             model="whisper-large-v3-turbo",
                             file=f,
@@ -209,11 +221,11 @@ def transcribe(audio: sr.AudioData) -> str:
                     )
                 except Exception as ge:
                     print(f"[stt] groq failed ({ge}); falling back to whisper_local")
-                    return _transcribe_whisper_local(audio, lang_code)
+                    return _transcribe_whisper_local(audio, lang_code, keep_short=keep_short)
             cli = OpenAI(api_key=Config.OPENAI_API_KEY)
             f = io.BytesIO(audio.get_wav_data())
             f.name = "speech.wav"
-            return _clean_transcript(cli.audio.transcriptions.create(model="whisper-1", file=f, language=lang_code).text)
+            return _finish(cli.audio.transcriptions.create(model="whisper-1", file=f, language=lang_code).text)
 
         # Primary Google STT engine with fallback
         lang = Config.STT_LANGUAGE or "en-IN"

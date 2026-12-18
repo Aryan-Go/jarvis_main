@@ -53,9 +53,9 @@ class Config:
     USER_LOCATION = _get("USER_LOCATION", "")
     TIMEZONE = _get("TIMEZONE", "")
 
-    # LLM
-    LLM_PROVIDER = _get("LLM_PROVIDER", "openai").lower()
-    _base, _model, _key_env = PROVIDERS.get(LLM_PROVIDER, PROVIDERS["openai"])
+    # LLM (2-model Skydive/Freefall architecture: Gemini Live + fast Worker model)
+    LLM_PROVIDER = _get("LLM_PROVIDER", "gemini").lower()
+    _base, _model, _key_env = PROVIDERS.get(LLM_PROVIDER, PROVIDERS["gemini"])
     LLM_BASE_URL = _get("LLM_BASE_URL") or _base
     LLM_MODEL = _get("LLM_MODEL") or _model
     LLM_API_KEY = _get("LLM_API_KEY") or (_get(_key_env) if _key_env else "") or "ollama"
@@ -64,6 +64,8 @@ class Config:
     VISION_MODEL = _get("VISION_MODEL") or LLM_MODEL
     MAX_AGENT_STEPS = _int("MAX_AGENT_STEPS", 25)
     OLLAMA_NUM_CTX = _int("OLLAMA_NUM_CTX", 4096)
+    CONTEXT_CHARS = _int("CONTEXT_CHARS", 0)
+    TOOL_RESULT_CHARS = _int("TOOL_RESULT_CHARS", 4000)
 
     # Fallback LLM (used automatically when primary is unconfigured or offline)
     LLM_FALLBACK_PROVIDER = _get("LLM_FALLBACK_PROVIDER", "ollama").lower()
@@ -71,7 +73,7 @@ class Config:
     LLM_FALLBACK_BASE_URL = _get("LLM_FALLBACK_BASE_URL") or _fb_base
     LLM_FALLBACK_MODEL = _get("LLM_FALLBACK_MODEL") or "qwen2.5:7b"
     LLM_FALLBACK_API_KEY = _get("LLM_FALLBACK_API_KEY") or (_get(_fb_key_env) if _fb_key_env else "") or "ollama"
-    OLLAMA_VISION_MODEL = _get("OLLAMA_VISION_MODEL", "qwen3-vl:8b-instruct")
+    OLLAMA_VISION_MODEL = _get("OLLAMA_VISION_MODEL", "gemma4:e2b")
 
     # Selective online cloud LLM (used only when local LLM gets stuck)
     LLM_CLOUD_PROVIDER = _get("LLM_CLOUD_PROVIDER", "gemini").lower()
@@ -101,6 +103,20 @@ class Config:
     QA_LLM_FALLBACK_MODEL = _get("QA_LLM_FALLBACK_MODEL") or "gemini-3.1-flash-lite"
     QA_LLM_API_KEY = _get("QA_LLM_API_KEY") or (_get(_qa_key_env) if _qa_key_env else "") or ""
 
+    # Skydive/Freefall-style UI control
+    AGENT_FAST_MODE = _bool("AGENT_FAST_MODE", True)
+    UI_BACKGROUND_MODE = _bool("UI_BACKGROUND_MODE", True)
+    UI_DRY_RUN = _bool("UI_DRY_RUN", False)
+    UI_STREAM_ACTIONS = _bool("UI_STREAM_ACTIONS", True)
+    DIRECT_VISION_BRAIN = _bool("DIRECT_VISION_BRAIN", True)
+    CONTINUOUS_BARGE_IN = _bool("CONTINUOUS_BARGE_IN", True)
+    GEMINI_LIVE_MODE = _bool("GEMINI_LIVE_MODE", True)
+    GEMINI_LIVE_MODEL = _get("GEMINI_LIVE_MODEL", "gemini-4-live")
+    LIVE_PUSH_TO_TALK = _bool("LIVE_PUSH_TO_TALK", True)
+    SCREEN_WATCHER_ENABLED = _bool("SCREEN_WATCHER_ENABLED", True)
+    LIVE_PARTIAL_STT = _bool("LIVE_PARTIAL_STT", True)
+    STT_PAUSE_THRESHOLD = float(_get("STT_PAUSE_THRESHOLD", "0.95") or 0.95)
+
     # Safety
     CONFIRM_MODE = _get("CONFIRM_MODE", "dangerous").lower()  # always | dangerous | never
 
@@ -118,7 +134,6 @@ class Config:
     SAY_VOICE = _get("SAY_VOICE", "Daniel")
     OPENAI_TTS_VOICE = _get("OPENAI_TTS_VOICE", "onyx")
     WAKE_THRESHOLD = float(_get("WAKE_THRESHOLD", "0.5") or 0.5)
-    FOLLOW_UP_SECONDS = float(_get("FOLLOW_UP_SECONDS", "6") or 6)
     ELEVENLABS_API_KEY = _get("ELEVENLABS_API_KEY")
     ELEVENLABS_VOICE_ID = _get("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
     GEMINI_API_KEY = _get("GEMINI_API_KEY")
@@ -140,10 +155,6 @@ class Config:
     TAVILY_API_KEY = _get("TAVILY_API_KEY")
     OPENWEATHER_API_KEY = _get("OPENWEATHER_API_KEY")
     NEWS_API_KEY = _get("NEWS_API_KEY")
-
-    # Media
-    SPOTIFY_CLIENT_ID = _get("SPOTIFY_CLIENT_ID")
-    SPOTIFY_CLIENT_SECRET = _get("SPOTIFY_CLIENT_SECRET")
 
     # Messaging
     WHATSAPP_SEND_DELAY = float(_get("WHATSAPP_SEND_DELAY", "3") or 3)

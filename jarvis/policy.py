@@ -1,10 +1,4 @@
-"""Security guardrails (OpenShell-inspired, deny-by-default for risky actions) + local audit log.
-
-- Shell commands matching destructive patterns are blocked outright.
-- Outbound data via tools is limited to the domains in data/policy.json ("allowed_domains"; ["*"] = any).
-- Every tool call is appended to data/audit.log so you can review exactly what the assistant did.
-All data stays on this Mac.
-"""
+"""Security guardrails (destructive command blocking, domain allowlist) + local audit log."""
 from __future__ import annotations
 
 import json
@@ -25,6 +19,69 @@ DEFAULT_POLICY = {
         r"curl[^|]*\|\s*(sudo\s+)?(ba|z)?sh", r"\bsudo\s+rm\b", r"chmod\s+-R\s+777\s+/",
     ],
 }
+
+
+_DELETE_SHELL_RE = re.compile(
+    r"(?:\b(?:rm|rmdir|unlink|srm|shred)\b"
+    r"|\bgit\s+(?:clean|reset\s+--hard)\b"
+    r"|\b(?:brew|pip3?|npm|yarn|pnpm)\s+uninstall\b"
+    r"|\bdelete\b.*(?:file|folder|dir|app|/Applications|~/|/Users/)"
+    r"|\bmove\b.*\bto\s+trash\b)",
+    re.I,
+)
+
+_DELETE_PYTHON_RE = re.compile(
+    r"(?:\b(?:os\.remove|os\.unlink|os\.rmdir|shutil\.rmtree|send2trash)\b|\.unlink\s*\()",
+)
+
+
+def is_destructive_delete(name: str, args: dict | None = None) -> bool:
+    """Return True only when a tool call deletes/removes files, folders, or apps from the Mac."""
+    tool_low = str(name or "").strip().lower()
+    if tool_low == "trash_file" or any(w in tool_low for w in ("delete", "remove", "trash")):
+        return True
+    a = args or {}
+    if tool_low in ("run_shell", "run_in_visible_terminal", "run_applescript"):
+        txt = f"{a.get('command', '')} {a.get('script', '')}".strip()
+        return bool(_DELETE_SHELL_RE.search(txt))
+    if tool_low == "run_python":
+        code = str(a.get("code") or "")
+        return bool(_DELETE_PYTHON_RE.search(code))
+    return False
+
+
+_SENSITIVE_SEND_RE = re.compile(
+    r"\b(?:send|post|publish|tweet|submit\s+order|send\s+message|send\s+email)\b",
+    re.I,
+)
+_SENSITIVE_DELETE_RE = re.compile(
+    r"\b(?:delete|remove|empty\s+trash|erase|permanently\s+delete|move\s+to\s+trash)\b",
+    re.I,
+)
+_SENSITIVE_FINANCIAL_RE = re.compile(
+    r"\b(?:buy\s+now|purchase|pay\s+now|checkout|place\s+order|confirm\s+payment|transfer\s+money|wire\s+transfer)\b",
+    re.I,
+)
+
+
+def is_sensitive_ui_action(op: str, element_label: str = "", text: str = "") -> str | None:
+    """Hardcoded safety gate for high-risk UI clicks/submissions (Freefall/Skydive-style).
+
+    Returns a short reason string if the UI action is sensitive, or None if safe.
+    """
+    op_low = (op or "").strip().lower()
+    if op_low not in ("click", "dblclick", "click_xy", "click_text", "press", "type_enter"):
+        return None
+    label = (element_label or "").strip()
+    if not label:
+        return None
+    if _SENSITIVE_FINANCIAL_RE.search(label):
+        return f"Blocked financial/purchase UI action on '{label[:50]}'"
+    if _SENSITIVE_DELETE_RE.search(label):
+        return f"Blocked destructive delete UI action on '{label[:50]}'"
+    if _SENSITIVE_SEND_RE.search(label):
+        return f"Blocked outbound send/post UI action on '{label[:50]}'"
+    return None
 
 
 def _policy() -> dict:

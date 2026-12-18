@@ -21,9 +21,14 @@ def main() -> None:
         help="speaking voice mode with Mac notch button (default)",
     )
     ap.add_argument(
+        "--app",
+        action="store_true",
+        help="use the full chat & memory desktop app window instead of the Skydive floating HUD",
+    )
+    ap.add_argument(
         "--notch",
         action="store_true",
-        help="use the legacy floating notch pill instead of the app window",
+        help="use the legacy floating notch pill instead of the Skydive HUD",
     )
     ap.add_argument(
         "--cli",
@@ -54,10 +59,11 @@ def main() -> None:
 
         print(Agent("cli", confirm=cli_confirm, on_event=on_event).run(" ".join(args.command)))
     else:
-        # Default: speaking AI assistant ready to take your voice order + Mac notch button
+        # Default: Skydive-style floating pill HUD + virtual cursor overlay
         from jarvis.interfaces.voice import run_voice
 
-        run_voice(ui="notch" if args.notch else "app")
+        ui_mode = "notch" if args.notch else "app" if args.app else "skydive"
+        run_voice(ui=ui_mode)
 
 
 if __name__ == "__main__":

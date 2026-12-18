@@ -150,6 +150,7 @@
   .pill.opening { color: var(--amber); border-color: rgba(255, 159, 10, 0.45); background: rgba(255, 159, 10, 0.1); }
   .pill.thinking { color: var(--purple); border-color: rgba(191, 90, 242, 0.45); background: rgba(191, 90, 242, 0.1); }
   .pill.speaking { color: var(--blue); border-color: rgba(10, 132, 255, 0.45); background: rgba(10, 132, 255, 0.12); }
+  .pill.confirm { color: #ffd60a; border-color: rgba(255, 214, 10, 0.45); background: rgba(255, 214, 10, 0.12); }
 
   #chat { flex: 1; overflow-y: auto; padding: 18px 18px 10px; display: flex; flex-direction: column; gap: 10px; }
   .empty { margin: auto; text-align: center; color: var(--muted); max-width: 340px; }
@@ -200,6 +201,11 @@
   }
   .mcq-submit:hover { background: #3b82f6; }
   .mcq-submit:disabled { opacity: 0.55; cursor: default; }
+  .mcq-custom {
+    width: 100%; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    border-radius: 8px; padding: 6px 9px; font: inherit; font-size: 12px; outline: 0;
+  }
+  .mcq-custom:focus { border-color: var(--blue); }
 
   .typing { align-self: flex-start; color: var(--muted); font-size: 12px; padding: 4px 18px; display: none; }
   .typing.on { display: block; }
@@ -336,6 +342,7 @@
     thinking: "#bf5af2",
     speaking: "#0a84ff",
     confirm: "#ffd60a",
+    mcq: "#38bdf8",
   };
   const $ = (id) => document.getElementById(id);
   const chat = $("chat"), input = $("input"), sendBtn = $("sendBtn");
@@ -354,6 +361,10 @@
       micBtn.classList.add("off");
       micBtn.textContent = "🎙 Mic Off";
       micBtn.title = "Turn microphone on";
+    } else if (state === "mcq") {
+      micBtn.classList.add("off");
+      micBtn.textContent = "🎙 Mic Off (MCQ)";
+      micBtn.title = "Mic paused while MCQ is open (click to override)";
     } else if (state === "opening_mic") {
       micBtn.classList.add("opening");
       micBtn.textContent = "⏳ Opening…";
@@ -377,6 +388,8 @@
     else if (state === "opening_mic") { pill.classList.add("opening"); pill.textContent = "Opening Mic"; }
     else if (state === "thinking") { pill.classList.add("thinking"); pill.textContent = "Running"; }
     else if (state === "speaking") { pill.classList.add("speaking"); pill.textContent = "Speaking"; }
+    else if (state === "confirm") { pill.classList.add("confirm"); pill.textContent = "Confirm? Say yes / no"; }
+    else if (state === "mcq") { pill.classList.add("speaking"); pill.textContent = "Choose Options"; }
     else { pill.textContent = "Mic Off"; }
   }
 
@@ -480,10 +493,10 @@
       state = s;
       const c = COLORS[s] || COLORS.paused;
       document.documentElement.style.setProperty("--accent", c);
-      $("orb").classList.toggle("off", s === "paused");
+      $("orb").classList.toggle("off", s === "paused" || s === "mcq");
       $("status").textContent = (text || s).replace(/^[^\w]+/, "").trim() || s;
       if (s === "thinking" || s === "speaking") busy = true;
-      else if (s === "listening" || s === "opening_mic" || s === "paused") busy = false;
+      else if (s === "listening" || s === "opening_mic" || s === "paused" || s === "confirm" || s === "mcq") busy = false;
       renderControls();
     },
     addMessage(role, text) {
@@ -548,6 +561,12 @@
           card.appendChild(block);
         });
 
+        const customInput = document.createElement("input");
+        customInput.type = "text";
+        customInput.className = "mcq-custom";
+        customInput.placeholder = "Optional custom note / extra instructions…";
+        card.appendChild(customInput);
+
         const subBtn = document.createElement("button");
         subBtn.type = "button";
         subBtn.className = "mcq-submit";
@@ -559,6 +578,9 @@
             const ans = chosen.length ? chosen.join(", ") : (q.options?.[0] || "Default");
             return `- ${q.question}: ${ans}`;
           });
+          const extra = customInput.value.trim();
+          if (extra) lines.push(`- Additional note: ${extra}`);
+          customInput.disabled = true;
           card.classList.add("done");
           subBtn.disabled = true;
           subBtn.textContent = "Submitted ✓";

@@ -50,6 +50,11 @@ _DOM_EXTRACT_JS = r"""(() => {
     '[role="radio"]',
     '[role="switch"]',
     '[role="option"]',
+    '[role="row"]',
+    '[role="listitem"]',
+    '[role="gridcell"]',
+    '[data-testid*="play"]',
+    '[data-testid*="track"]',
     '[contenteditable="true"]',
     '[tabindex]:not([tabindex="-1"])'
   ].join(',');
@@ -82,33 +87,54 @@ _DOM_EXTRACT_JS = r"""(() => {
   };
 
   const getLabel = (el) => {
+    let base = '';
     const aria = clean(el.getAttribute('aria-label'));
-    if (aria) return aria;
-    const ph = clean(el.getAttribute('placeholder'));
-    if (ph) return ph;
-    const title = clean(el.getAttribute('title'));
-    if (title) return title;
+    if (aria) base = aria;
+    if (!base) {
+      const ph = clean(el.getAttribute('placeholder'));
+      if (ph) base = ph;
+    }
+    if (!base) {
+      const title = clean(el.getAttribute('title'));
+      if (title) base = title;
+    }
+    if (!base) {
+      const dtid = clean(el.getAttribute('data-testid'));
+      if (dtid && /(?:play|pause|track|song)/i.test(dtid)) base = dtid;
+    }
+    if (!base) {
+      const svgLbl = el.querySelector('svg[aria-label], svg title');
+      if (svgLbl) {
+        base = clean(svgLbl.getAttribute('aria-label') || svgLbl.textContent);
+      }
+    }
     const tag = el.tagName.toLowerCase();
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (!base && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
       const val = clean(el.value);
-      if (val) return val;
-      if (el.id) {
+      if (val) base = val;
+      if (!base && el.id) {
         const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
         if (lbl) {
           const lt = clean(lbl.innerText || lbl.textContent);
-          if (lt) return lt;
+          if (lt) base = lt;
         }
       }
-      const parentLbl = el.closest('label');
-      if (parentLbl) {
-        const lt = clean(parentLbl.innerText || parentLbl.textContent);
-        if (lt) return lt;
+      if (!base) {
+        const parentLbl = el.closest('label');
+        if (parentLbl) {
+          const lt = clean(parentLbl.innerText || parentLbl.textContent);
+          if (lt) base = lt;
+        }
       }
     }
-    const txt = clean(el.innerText || el.textContent);
-    if (txt) return txt;
-    const alt = clean(el.getAttribute('alt') || el.getAttribute('name'));
-    return alt;
+    if (!base) {
+      const txt = clean(el.innerText || el.textContent);
+      if (txt) base = txt;
+    }
+    if (!base) {
+      base = clean(el.getAttribute('alt') || el.getAttribute('name'));
+    }
+    return base;
   };
 
   const nodes = document.querySelectorAll(selector);
@@ -127,17 +153,25 @@ _DOM_EXTRACT_JS = r"""(() => {
     }
 
     const role = mapRole(el);
-    const label = getLabel(el).slice(0, 60);
+    let label = getLabel(el);
+    if (r.width <= 36 && r.height <= 36 && (!label || /^(?:play|pause|more|options|like)$/i.test(label))) {
+      const row = el.closest('[role="row"], [role="listitem"], tr, li');
+      if (row) {
+        const rowTxt = clean(row.innerText || row.textContent).slice(0, 40);
+        if (rowTxt) label = (label || 'Play') + ' [' + rowTxt + ']';
+      }
+    }
+    label = label.slice(0, 65);
     if (!label && role !== 'input' && role !== 'search') continue;
 
     const x = Math.round(sx + chromeLeft + r.left + r.width / 2);
     const y = Math.round(sy + chromeTop + r.top + r.height / 2);
 
-    const dup = seen.some((p) => p.label === label && Math.abs(p.x - x) <= 10 && Math.abs(p.y - y) <= 10);
+    const dup = seen.some((p) => p.label === label && Math.abs(p.x - x) <= 6 && Math.abs(p.y - y) <= 6);
     if (dup) continue;
 
     seen.push({ label, x, y });
-    elements.push({ role, label, x, y });
+    elements.push({ role, label, x, y, w: Math.round(r.width), h: Math.round(r.height) });
   }
 
   return JSON.stringify({
@@ -155,13 +189,13 @@ def resolve_dom_browser(app_name: str) -> tuple[str, str] | None:
     return SUPPORTED_BROWSERS.get(key)
 
 
-def _build_dom_js(max_elements: int = 80) -> str:
+def _build_dom_js(max_elements: int = 140) -> str:
     """Return the DOM extraction JavaScript with the requested element limit."""
-    limit = max(1, min(int(max_elements), 200))
+    limit = max(1, min(int(max_elements), 220))
     return _DOM_EXTRACT_JS.replace("__MAX_ELEMENTS__", str(limit))
 
 
-def extract_browser_dom(app_name: str, max_elements: int = 80, timeout: float = 1.5) -> dict:
+def extract_browser_dom(app_name: str, max_elements: int = 140, timeout: float = 1.5) -> dict:
     """Extract live interactive DOM elements with macOS screen coordinates from the active browser tab."""
     resolved = resolve_dom_browser(app_name)
     if not resolved:
@@ -237,11 +271,11 @@ def extract_browser_dom(app_name: str, max_elements: int = 80, timeout: float = 
     "Inspect the active browser tab's live DOM structure and interactive elements with exact screen (x, y) coordinates (fast, no screenshot or OCR).",
     {
         "browser": "Optional browser name; empty = currently active browser",
-        "max_elements": "Max interactive elements to return (default 80)",
+        "max_elements": "Max interactive elements to return (default 140)",
     },
     category="web",
 )
-def inspect_browser_dom(browser: str = "", max_elements: int = 80) -> str:
+def inspect_browser_dom(browser: str = "", max_elements: int = 140) -> str:
     from .system import _active_browser
 
     target = browser.strip() or (_active_browser() or "")

@@ -1,11 +1,4 @@
-"""Wake-word & audio trigger detection ("Hey Jarvis" / Double-Clap).
-
-Engines:
-  clap          - 100% local zero-latency double-clap detector (no key/model needed)
-  porcupine     - Picovoice, very accurate, built-in "jarvis" keyword (free key from console.picovoice.ai)
-  openwakeword  - fully open-source, built-in "hey_jarvis" model, no key needed
-  none          - button mode / direct voice activation
-"""
+"""Wake-word / double-clap detection: clap, porcupine, openwakeword, or none."""
 from __future__ import annotations
 
 import threading

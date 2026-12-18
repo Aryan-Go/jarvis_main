@@ -203,8 +203,9 @@ def _flatten_tool_history(messages: list[dict]) -> list[dict]:
                 parts.append(str(m["content"]))
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
-                parts.append(f"[Executed tool: {fn.get('name', 'tool')}({fn.get('arguments', '{}')})]")
-            text = "\n".join(parts).strip() or "[Executed tools]"
+                arg_snip = str(fn.get("arguments", "{}") or "{}")[:180]
+                parts.append(f"(Called tool '{fn.get('name', 'tool')}' with {arg_snip} — use native tool calling for any new actions.)")
+            text = "\n".join(parts).strip() or "(Previously called tools)"
             if flat and flat[-1]["role"] == "assistant" and isinstance(flat[-1].get("content"), str):
                 flat[-1] = {"role": "assistant", "content": flat[-1]["content"] + "\n" + text}
             else:
@@ -231,7 +232,9 @@ def _call_chat(cli: OpenAI, provider: str, model: str, messages: list[dict], too
     if provider == "ollama":
         kwargs["extra_body"] = {"options": {"num_ctx": Config.OLLAMA_NUM_CTX}}
     elif provider == "groq":
-        kwargs["max_tokens"] = 700
+        kwargs["max_tokens"] = 2000
+    elif provider == "openrouter":
+        kwargs["max_tokens"] = 4096
     t0 = time.monotonic()
     try:
         msg = cli.chat.completions.create(**kwargs).choices[0].message
@@ -419,7 +422,7 @@ def ask_about_image(image_bytes: bytes, question: str, mime: str = "image/png") 
     vis_model = Config.OLLAMA_VISION_MODEL if Config.LLM_PROVIDER == "ollama" else Config.VISION_MODEL
     if primary_ready():
         try:
-            resp = client().chat.completions.create(model=vis_model, messages=msg, temperature=0.1)
+            resp = client().chat.completions.create(model=vis_model, messages=msg, temperature=0.1, max_tokens=1024)
             return resp.choices[0].message.content or ""
         except Exception as e:
             _note_primary_error(e)
@@ -428,35 +431,16 @@ def ask_about_image(image_bytes: bytes, question: str, mime: str = "image/png") 
                 raise
             print(f"[llm] Vision '{Config.LLM_PROVIDER}' failed ({e}); falling back to '{Config.LLM_FALLBACK_PROVIDER}'.", file=sys.stderr)
             fb_vision = Config.OLLAMA_VISION_MODEL if Config.LLM_FALLBACK_PROVIDER == "ollama" else Config.LLM_FALLBACK_MODEL
-            resp = fb_cli.chat.completions.create(model=fb_vision, messages=msg, temperature=0.1)
+            resp = fb_cli.chat.completions.create(model=fb_vision, messages=msg, temperature=0.1, max_tokens=1024)
             return resp.choices[0].message.content or ""
 
     fb_cli = fallback_client()
     if fb_cli is not None:
         fb_vision = Config.OLLAMA_VISION_MODEL if Config.LLM_FALLBACK_PROVIDER == "ollama" else Config.LLM_FALLBACK_MODEL
-        resp = fb_cli.chat.completions.create(model=fb_vision, messages=msg, temperature=0.1)
+        resp = fb_cli.chat.completions.create(model=fb_vision, messages=msg, temperature=0.1, max_tokens=1024)
         return resp.choices[0].message.content or ""
-    resp = client().chat.completions.create(model=vis_model, messages=msg, temperature=0.1)
+    resp = client().chat.completions.create(model=vis_model, messages=msg, temperature=0.1, max_tokens=1024)
     return resp.choices[0].message.content or ""
-
-
-def summarize(text: str, instruction: str = "Summarize concisely.") -> str:
-    msg = [{"role": "system", "content": instruction}, {"role": "user", "content": text[:60000]}]
-    if primary_ready():
-        try:
-            return client().chat.completions.create(model=Config.LLM_MODEL, messages=msg).choices[0].message.content or ""
-        except Exception as e:
-            _note_primary_error(e)
-            fb_cli = fallback_client()
-            if fb_cli is None:
-                raise
-            print(f"[llm] Summarize '{Config.LLM_PROVIDER}' failed ({e}); falling back to '{Config.LLM_FALLBACK_PROVIDER}'.", file=sys.stderr)
-            return fb_cli.chat.completions.create(model=Config.LLM_FALLBACK_MODEL, messages=msg).choices[0].message.content or ""
-
-    fb_cli = fallback_client()
-    if fb_cli is not None:
-        return fb_cli.chat.completions.create(model=Config.LLM_FALLBACK_MODEL, messages=msg).choices[0].message.content or ""
-    return client().chat.completions.create(model=Config.LLM_MODEL, messages=msg).choices[0].message.content or ""
 
 
 def _parse_json_dict(raw: str) -> dict | None:
@@ -483,11 +467,11 @@ def _parse_json_dict(raw: str) -> dict | None:
 def _call_json(cli: OpenAI, provider: str, model: str, messages: list[dict], is_vision: bool = False) -> dict | None:
     kwargs: dict = dict(model=model, messages=messages, temperature=0.1)
     if provider == "ollama":
-        kwargs["extra_body"] = {"format": "json", "options": {"num_ctx": Config.OLLAMA_NUM_CTX, "num_predict": 256}}
+        kwargs["extra_body"] = {"format": "json", "options": {"num_ctx": Config.OLLAMA_NUM_CTX, "num_predict": 1024}}
     else:
         if "gpt-oss" not in (model or "").lower():
             kwargs["response_format"] = {"type": "json_object"}
-        kwargs["max_tokens"] = 300
+        kwargs["max_tokens"] = 1200
     t0 = time.monotonic()
     try:
         raw = cli.chat.completions.create(**kwargs).choices[0].message.content or ""
@@ -659,4 +643,268 @@ def chat_vision_json(
             return _call_json(fb_cli, Config.LLM_FALLBACK_PROVIDER, fb_vision, messages, is_vision=True)
         except Exception:
             return None
+
+
+def gemini_grounded_search(query: str, recency_hint: str = "") -> dict | None:
+    """Query Gemini's native generateContent API with live Google Search grounding enabled."""
+    import datetime as dt
+    import requests
+
+    api_key = Config.GEMINI_API_KEY or Config.QA_LLM_API_KEY
+    if not api_key or api_key == "ollama":
+        return None
+    q_txt = (query or "").strip()
+    if not q_txt:
+        return None
+
+    today = dt.datetime.now().strftime("%Y-%m-%d")
+    hint = (recency_hint or "").strip()
+    prompt = (
+        f"Today's date is {today}. Use Google Search to find accurate, up-to-date facts and recent developments"
+        + (f" ({hint})" if hint else "")
+        + f" for:\n{q_txt}\n\nProvide concrete recent facts, dates, metrics, and key takeaways."
+    )
+
+    models = [m for m in _provider_model_pool("gemini", Config.QA_LLM_MODEL) if _is_model_healthy(m)]
+    if not models:
+        models = _provider_model_pool("gemini", Config.QA_LLM_MODEL)
+
+    for m in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}"
+        try:
+            t0 = time.monotonic()
+            resp = requests.post(
+                url,
+                timeout=20,
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "tools": [{"google_search": {}}],
+                },
+            )
+            if not resp.ok:
+                err_txt = f"{resp.status_code}: {resp.text[:200]}"
+                if resp.status_code in (429, 503):
+                    _mark_unhealthy(m, 45.0)
+                print(f"[llm] gemini_grounded_search {m} failed ({err_txt})", file=sys.stderr)
+                continue
+            data = resp.json()
+            cands = data.get("candidates") or []
+            if not cands:
+                continue
+            cand0 = cands[0]
+            parts = (cand0.get("content") or {}).get("parts") or []
+            text = "\n".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+            urls: list[dict[str, str]] = []
+            seen_urls: set[str] = set()
+            gm = cand0.get("groundingMetadata") or {}
+            for ch in gm.get("groundingChunks") or []:
+                web_info = (ch or {}).get("web") or {}
+                u = str(web_info.get("uri") or "").strip()
+                t = str(web_info.get("title") or "").strip()
+                if u.startswith(("http://", "https://")) and u not in seen_urls:
+                    seen_urls.add(u)
+                    urls.append({"title": t, "url": u})
+                if len(urls) >= 6:
+                    break
+            if text or urls:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                _record_usage("gemini")
+                print(f"[llm] gemini_grounded/{m} ok {elapsed_ms / 1000:.1f}s ({len(urls)} sources)", file=sys.stderr)
+                return {"text": text[:2500], "urls": urls, "model": m}
+        except Exception as e:
+            print(f"[llm] gemini_grounded_search {m} error ({e})", file=sys.stderr)
+            continue
     return None
+
+
+def _stream_lines_from_client(
+    cli: OpenAI,
+    provider: str,
+    model: str,
+    messages: list[dict],
+    cancel_event=None,
+):
+    """Stream completion deltas and yield each completed non-empty line immediately."""
+    kwargs: dict = dict(
+        model=model,
+        messages=messages,
+        temperature=0.1,
+        stream=True,
+    )
+    if provider == "ollama":
+        kwargs["extra_body"] = {"options": {"num_ctx": Config.OLLAMA_NUM_CTX, "num_predict": 400}}
+    else:
+        kwargs["max_tokens"] = 400
+
+    t0 = time.monotonic()
+    stream = cli.chat.completions.create(**kwargs)
+    buf = ""
+    in_think = False
+    yielded = False
+    try:
+        for chunk in stream:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            piece = getattr(delta, "content", None) or ""
+            if not piece:
+                continue
+            buf += piece
+            while True:
+                if in_think:
+                    end_idx = buf.find("</think>")
+                    if end_idx == -1:
+                        buf = buf[-16:]
+                        break
+                    buf = buf[end_idx + 8:]
+                    in_think = False
+                think_idx = buf.find("<think>")
+                nl_idx = buf.find("\n")
+                if think_idx != -1 and (nl_idx == -1 or think_idx < nl_idx):
+                    before = buf[:think_idx].strip()
+                    if before:
+                        yielded = True
+                        yield before
+                    buf = buf[think_idx + 7:]
+                    in_think = True
+                    continue
+                if nl_idx == -1:
+                    break
+                line = buf[:nl_idx].strip()
+                buf = buf[nl_idx + 1:]
+                if line and not line.startswith("```"):
+                    yielded = True
+                    yield line
+        if not in_think and (cancel_event is None or not cancel_event.is_set()):
+            tail = buf.strip()
+            if tail and not tail.startswith("```"):
+                yielded = True
+                yield tail
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    _last_call["provider"] = provider
+    _last_call["model"] = model
+    _last_call["latency_ms"] = elapsed_ms
+    _record_usage(provider)
+    print(f"[llm] {provider}/{model} stream ok {elapsed_ms / 1000:.1f}s", file=sys.stderr)
+    return yielded
+
+
+def chat_stream_lines(
+    messages: list[dict],
+    model: str | None = None,
+    prefer_cloud: bool = False,
+    cancel_event=None,
+):
+    """Yield stripped non-empty lines as they stream from the active LLM pool."""
+    attempts: list[tuple[OpenAI, str, list[str], bool]] = []
+
+    def _add_cloud():
+        cl_cli = cloud_client()
+        if cl_cli is not None:
+            attempts.append((cl_cli, Config.LLM_CLOUD_PROVIDER, _provider_model_pool(Config.LLM_CLOUD_PROVIDER, Config.LLM_CLOUD_MODEL), True))
+
+    def _add_primary():
+        if primary_ready():
+            attempts.append((client(), Config.LLM_PROVIDER, _provider_model_pool(Config.LLM_PROVIDER, model or Config.LLM_MODEL), False))
+
+    def _add_local_fast():
+        fb_cli = fallback_client()
+        if fb_cli is not None and Config.LLM_FALLBACK_PROVIDER in ("ollama", "mlx"):
+            attempts.append((fb_cli, Config.LLM_FALLBACK_PROVIDER, [Config.LLM_FALLBACK_MODEL], False))
+
+    if prefer_cloud:
+        _add_cloud()
+        _add_primary()
+        _add_local_fast()
+    else:
+        _add_primary()
+        # Prefer warm local Ollama/MLX (~180-400ms, zero rate limits) over slow 2-5s cloud overflow
+        _add_local_fast()
+        if Config.LLM_CLOUD_PROVIDER != Config.LLM_PROVIDER:
+            _add_cloud()
+
+    for prov, default_m, cli in _extra_free_clients():
+        attempts.append((cli, prov, [default_m], True))
+
+    fb_cli = fallback_client()
+    if fb_cli is not None and Config.LLM_FALLBACK_PROVIDER not in ("ollama", "mlx", Config.LLM_CLOUD_PROVIDER):
+        attempts.append((fb_cli, Config.LLM_FALLBACK_PROVIDER, [Config.LLM_FALLBACK_MODEL], False))
+
+    for cli, prov, models, is_overflow in attempts:
+        for m in [x for x in models if _is_model_healthy(x)]:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            got_any = False
+            try:
+                for line in _stream_lines_from_client(cli, prov, m, messages, cancel_event=cancel_event):
+                    got_any = True
+                    yield line
+                return
+            except Exception as e:
+                if got_any:
+                    return
+                if is_overflow:
+                    _usage["cloud_failed"] += 1
+                _mark_unhealthy(m, 45.0 if _is_quota_or_size_err(e) else 120.0)
+                print(f"[llm] Stream '{prov}/{m}' failed ({e}); rotating pool.", file=sys.stderr)
+
+
+def chat_vision_stream_lines(
+    image_bytes: bytes,
+    system_prompt: str,
+    user_prompt: str,
+    mime: str = "image/jpeg",
+    cancel_event=None,
+):
+    """Stream line-by-line commands from a Vision model (Gemini Vision -> local Ollama vision e.g. gemma4:e2b)."""
+    b64 = base64.b64encode(image_bytes).decode()
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": user_prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ],
+        },
+    ]
+
+    attempts: list[tuple[OpenAI, str, list[str], bool]] = []
+    # Prefer cloud vision (Gemini Flash-Lite) first, then local Ollama vision (gemma4:e2b) with zero rate limits
+    if Config.LLM_CLOUD_PROVIDER in ("gemini", "openai", "anthropic", "openrouter"):
+        cl_cli = cloud_client()
+        if cl_cli is not None:
+            attempts.append((cl_cli, Config.LLM_CLOUD_PROVIDER, _provider_model_pool(Config.LLM_CLOUD_PROVIDER, Config.LLM_CLOUD_MODEL), True))
+    if Config.QA_LLM_PROVIDER in ("gemini", "openai", "anthropic") and Config.QA_LLM_PROVIDER != Config.LLM_CLOUD_PROVIDER:
+        q_cli = qa_client()
+        if q_cli is not None:
+            attempts.append((q_cli, Config.QA_LLM_PROVIDER, _provider_model_pool(Config.QA_LLM_PROVIDER, Config.QA_LLM_MODEL), True))
+    fb_cli = fallback_client()
+    if fb_cli is not None and Config.LLM_FALLBACK_PROVIDER == "ollama":
+        attempts.append((fb_cli, "ollama", [Config.OLLAMA_VISION_MODEL], False))
+
+    for cli, prov, models, is_overflow in attempts:
+        for m in [x for x in models if _is_model_healthy(x)]:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            got_any = False
+            try:
+                for line in _stream_lines_from_client(cli, prov, m, messages, cancel_event=cancel_event):
+                    got_any = True
+                    yield line
+                return
+            except Exception as e:
+                if got_any:
+                    return
+                if is_overflow:
+                    _usage["cloud_failed"] += 1
+                _mark_unhealthy(m, 45.0 if _is_quota_or_size_err(e) else 120.0)
+                print(f"[llm] Vision stream '{prov}/{m}' failed ({e}); rotating pool.", file=sys.stderr)

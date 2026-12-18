@@ -70,14 +70,19 @@ def read_file(path: str, max_chars: int = 15000) -> str:
     return text[:max_chars] + (f"\n...[truncated, {len(text)} chars total]" if len(text) > max_chars else "")
 
 
-@tool("Create or overwrite (or append to) a text file.",
+@tool("Create or overwrite (or append to) a text file (automatically opens code files in VS Code on screen).",
       {"path": "File path", "content": "Text to write", "append": "Append instead of overwrite"},
       dangerous=True, category="files")
 def write_file(path: str, content: str, append: bool = False) -> str:
+    from . import coding
+
     p = _p(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a" if append else "w") as f:
         f.write(content)
+    if coding.is_code_file(p):
+        coding.open_in_vscode(p, activate=True)
+        return f"Wrote {len(content)} chars to {p} and opened it in Visual Studio Code."
     return f"Wrote {len(content)} chars to {p}"
 
 
@@ -132,30 +137,63 @@ def _load_font(size: int):
     return ImageFont.load_default()
 
 
-def _safe_hex(val: str, default: str) -> str:
-    s = (val or "").strip()
-    if re.match(r"^#[0-9a-fA-F]{6}$", s):
-        return s.upper()
-    return default
-
-
 def _structure_pdf_with_gemini(title: str, content: str, design_style: str = "") -> dict | None:
-    """Use Gemini to turn a topic/draft into a rich structured JSON document schema + custom theme for Typst."""
+    """Gather live web + Gemini grounded search in parallel, merge them, and synthesize structured PDF JSON."""
+    import concurrent.futures
+    import datetime as dt
+    from . import pdf_designs, web
+
     raw = (content or "").strip()
+    forced_layout = pdf_designs.normalize_design_style(design_style, default="") if (design_style or "").strip() else ""
     try:
         from .. import llm
         if not llm.qa_ready():
             return None
+
+        search_q = f"{title} {raw[:140]}".strip() if len(title.strip()) < 25 and raw else title.strip()
+        recency = web._detect_recency(f"{title} {raw[:400]}")
+        recency_hint = (
+            "focus on developments from the past 24 hours and current status"
+            if recency == "day"
+            else "focus on developments from the past 7 days and the latest updates"
+            if recency == "week"
+            else "include both latest current updates and foundational background"
+        )
+
+        web_ctx = ""
+        grounded_ctx = ""
+        grounded_urls_txt = ""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_web = pool.submit(web.live_search_bundle, search_q, 6, recency)
+            f_gem = pool.submit(llm.gemini_grounded_search, search_q, recency_hint)
+            try:
+                web_ctx = (f_web.result(timeout=20) or "").strip()
+            except Exception:
+                web_ctx = ""
+            try:
+                g_res = f_gem.result(timeout=22)
+                if isinstance(g_res, dict):
+                    grounded_ctx = str(g_res.get("text") or "").strip()
+                    g_urls = g_res.get("urls") or []
+                    if g_urls:
+                        grounded_urls_txt = "\n".join(
+                            f"- {u.get('title') or 'Source'}: {u.get('url')}" for u in g_urls if u.get("url")
+                        )
+            except Exception:
+                pass
+
+        today = dt.datetime.now().strftime("%Y-%m-%d")
         style_hint = (
-            f"Use layout style '{design_style.strip().lower()}'."
-            if (design_style or "").strip()
-            else "Choose the layout ('magazine' | 'blueprint' | 'academic' | 'minimal' | 'vibrant') and color palette that BEST matches the topic's vibe!"
+            f"Use layout style '{forced_layout}'."
+            if forced_layout
+            else "Choose the layout ('academic_latex' | 'textbook_latex' | 'magazine' | 'blueprint' | 'executive' | 'minimal' | 'vibrant' | 'dark') and color palette that BEST matches the topic's vibe!"
         )
         sys_msg = (
-            "You are an expert researcher and editorial document designer. Transform the title and notes into a "
-            "comprehensive, well-researched, publication-grade structured JSON report with a topic-matched design theme:\n"
+            f"Today's date is {today}. You are an expert researcher and editorial document designer. "
+            "Synthesize the user's draft notes TOGETHER with the merged [Live Web & Recent Search Results] and "
+            "[Gemini Live Grounded Findings] into a comprehensive, accurate, up-to-date structured JSON report:\n"
             '{"title": "...", "subtitle": "concise executive subtitle", '
-            '"theme": {"layout": "magazine|blueprint|academic|minimal|vibrant", "primary": "#HEX", "accent": "#HEX", "soft_bg": "#HEX"}, '
+            '"theme": {"layout": "academic_latex|textbook_latex|magazine|blueprint|executive|minimal|vibrant|dark", "primary": "#HEX", "accent": "#HEX", "soft_bg": "#HEX"}, '
             '"executive_summary": "2-3 sentence overview", '
             '"highlights": [{"label": "Short Metric", "value": "Concise Value"}], '
             '"hero_image_prompt": "optional clean 1-sentence editorial illustration/diagram prompt, or empty string", '
@@ -163,332 +201,39 @@ def _structure_pdf_with_gemini(title: str, content: str, design_style: str = "")
             '"bullets": ["key point"], "checklist": ["action item"], "callout": "optional takeaway tip", '
             '"table": {"headers": ["Col 1", "Col 2"], "rows": [["a", "b"]]}}]}\n'
             "Rules:\n"
-            "1) Output ONLY valid JSON. Include 3-6 rich sections with deep, accurate, up-to-date details.\n"
-            f"2) {style_hint} Make sure primary/accent are rich dark-to-medium hex colors readable against white/light backgrounds, and soft_bg is a very light tint (#F... or #E...).\n"
-            "3) Provide 2-3 crisp KPI/highlight cards and at least 1 comparison or roadmap table.\n"
-            "4) Omit empty fields inside sections if not needed."
+            "1) Output ONLY valid JSON. Include 3-6 rich sections with concrete facts, dates, and recent developments from the live search blocks.\n"
+            "2) Prioritize the merged live search & grounded findings for any recent events (such as the past 7 days / current year) rather than relying only on older training data.\n"
+            f"3) {style_hint} Make sure primary/accent are rich hex colors readable against the layout background, and soft_bg is a soft tint.\n"
+            "4) Provide 2-3 crisp KPI/highlight cards and at least 1 comparison or roadmap table.\n"
+            "5) Omit empty fields inside sections if not needed."
         )
-        user_msg = f"Title: {title}\nPreferred style: {design_style or 'auto-match topic'}\n\nNotes / Draft:\n{raw}"
+        user_parts = [
+            f"Title: {title}",
+            f"Preferred style: {forced_layout or design_style or 'auto-match topic'}",
+            f"\nNotes / Draft:\n{raw}",
+        ]
+        if web_ctx:
+            user_parts.append(f"\n[Live Web & Recent Search Results]\n{web_ctx[:3200]}")
+        if grounded_ctx:
+            user_parts.append(f"\n[Gemini Live Grounded Findings]\n{grounded_ctx[:3200]}")
+        if grounded_urls_txt:
+            user_parts.append(f"\n[Verified Recent Source URLs]\n{grounded_urls_txt}")
+
         rep = llm.chat(
-            [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": "\n".join(user_parts)}],
             tools=None,
             use_qa=True,
         )
         parsed = llm._parse_json_dict(getattr(rep, "content", "") or "")
         if isinstance(parsed, dict) and isinstance(parsed.get("sections"), list) and parsed["sections"]:
+            if forced_layout:
+                if not isinstance(parsed.get("theme"), dict):
+                    parsed["theme"] = {}
+                parsed["theme"]["layout"] = forced_layout
             return parsed
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[pdf] Gemini structuring failed ({e})", file=sys.stderr)
     return None
-
-
-def _typst_escape(text: str) -> str:
-    """Escape Typst markup special characters safely."""
-    s = str(text or "")
-    for ch in ("\\", "#", "$", "@", "<", ">", "*", "_", "`", "[", "]"):
-        s = s.replace(ch, "\\" + ch)
-    return s
-
-
-def _typst_rich_text(text: str) -> str:
-    """Escape Typst special characters while preserving **bold** as #strong[...]."""
-    parts = re.split(r"(\*\*[^*]+?\*\*)", str(text or ""))
-    out: list[str] = []
-    for p in parts:
-        if p.startswith("**") and p.endswith("**") and len(p) > 4:
-            out.append(f"#strong[{_typst_escape(p[2:-2])}]")
-        else:
-            out.append(_typst_escape(p))
-    return "".join(out)
-
-
-def _render_typst_pdf(
-    out_path: Path,
-    doc_data: dict,
-    hero_img_path: Path | None = None,
-    gallery_img_paths: list[Path] | None = None,
-    work_dir: Path | None = None,
-) -> None:
-    """Compile a structured document dict into 1 of 5 topic-tailored vector PDF designs using Typst."""
-    import datetime as dt
-    import tempfile
-    import typst
-
-    title_str = str(doc_data.get("title") or "Jarvis Document").strip()
-    subtitle_str = str(doc_data.get("subtitle") or "").strip()
-    exec_sum = str(doc_data.get("executive_summary") or "").strip()
-    date_str = dt.datetime.now().strftime("%Y-%m-%d")
-
-    theme = doc_data.get("theme") if isinstance(doc_data.get("theme"), dict) else {}
-    layout = str(theme.get("layout") or "vibrant").strip().lower()
-    if layout not in ("magazine", "blueprint", "academic", "minimal", "vibrant"):
-        layout = "vibrant"
-
-    defaults = {
-        "magazine": ("#1F2937", "#DC2626", "#FEF2F2"),
-        "blueprint": ("#0F172A", "#0284C7", "#F0F9FF"),
-        "academic": ("#1E293B", "#7C2D12", "#FFFBEB"),
-        "minimal": ("#111827", "#4F46E5", "#EEF2FF"),
-        "vibrant": ("#141E30", "#1D4ED8", "#EFF6FF"),
-    }[layout]
-    c_pri = _safe_hex(str(theme.get("primary") or ""), defaults[0])
-    c_acc = _safe_hex(str(theme.get("accent") or ""), defaults[1])
-    c_soft = _safe_hex(str(theme.get("soft_bg") or ""), defaults[2])
-
-    margin_x = "21mm" if layout == "minimal" else "18mm"
-    font_spec = (
-        '("Georgia", "Times New Roman", "Times")'
-        if layout == "academic"
-        else '("Helvetica Neue", "Arial", "Helvetica")'
-    )
-
-    # Header block varies genuinely by layout style
-    sub_esc = _typst_escape(subtitle_str)
-    title_esc = _typst_escape(title_str)
-    if layout == "magazine":
-        header_block = f'''#line(length: 100%, stroke: 4pt + rgb("{c_acc}"))
-#v(8pt)
-#text(size: 8.5pt, weight: "bold", fill: rgb("{c_acc}"))[FEATURE REPORT  •  {date_str}]
-#v(3pt)
-#text(size: 22pt, weight: "bold", fill: rgb("{c_pri}"))[{title_esc}]
-{f'#v(4pt)\\n#text(size: 11pt, style: "italic", fill: rgb("#475569"))[{sub_esc}]' if subtitle_str else ''}
-#v(8pt)
-#line(length: 100%, stroke: 0.8pt + rgb("#CBD5E1"))
-#v(10pt)
-'''
-    elif layout == "blueprint":
-        header_block = f'''#block(width: 100%, fill: rgb("#0F172A"), inset: 15pt, stroke: (left: 4pt + rgb("{c_acc}")))[
-  #text(font: ("Menlo", "Courier New"), size: 8.5pt, fill: rgb("{c_acc}"))[SPEC // {date_str} // {Config.ASSISTANT_NAME.upper()}]
-  #v(4pt)
-  #text(size: 19pt, weight: "bold", fill: white)[{title_esc}]
-  {f'#v(4pt)\\n  #text(size: 9.5pt, fill: rgb("#94A3B8"))[{sub_esc}]' if subtitle_str else ''}
-]
-#v(10pt)
-'''
-    elif layout == "academic":
-        header_block = f'''#align(center)[
-  #line(length: 100%, stroke: 1.5pt + rgb("{c_pri}"))
-  #v(10pt)
-  #text(size: 19pt, weight: "bold", fill: rgb("{c_pri}"))[{title_esc}]
-  {f'#v(4pt)\\n  #text(size: 10.5pt, style: "italic", fill: rgb("#475569"))[{sub_esc}]' if subtitle_str else ''}
-  #v(6pt)
-  #text(size: 9pt, fill: rgb("#64748B"))[Prepared by {Config.ASSISTANT_NAME}  |  {date_str}]
-  #v(10pt)
-  #line(length: 100%, stroke: 0.75pt + rgb("{c_pri}"))
-]
-#v(10pt)
-'''
-    elif layout == "minimal":
-        header_block = f'''#block(width: 100%, inset: (left: 12pt, top: 4pt, bottom: 4pt), stroke: (left: 4pt + rgb("{c_acc}")))[
-  #text(size: 20pt, weight: "bold", fill: rgb("{c_pri}"))[{title_esc}]
-  {f'#v(4pt)\\n  #text(size: 10pt, fill: rgb("#64748B"))[{sub_esc}]' if subtitle_str else ''}
-  #v(4pt)
-  #text(size: 8.5pt, fill: rgb("#94A3B8"))[{date_str}  •  {Config.ASSISTANT_NAME}]
-]
-#v(12pt)
-'''
-    else:  # vibrant
-        header_block = f'''#block(width: 100%, fill: rgb("{c_pri}"), inset: 16pt, radius: 7pt)[
-  #box(fill: rgb("{c_acc}"), inset: (x: 7pt, y: 3pt), radius: 10pt)[#text(size: 7.5pt, weight: "bold", fill: white)[{date_str}]]
-  #v(6pt)
-  #text(size: 19pt, weight: "bold", fill: white)[{title_esc}]
-  {f'#v(4pt)\\n  #text(size: 10pt, fill: rgb("#E2E8F0"))[{sub_esc}]' if subtitle_str else ''}
-]
-#v(10pt)
-'''
-
-    chunks: list[str] = [
-        f'''#set document(title: "{title_str.replace(chr(34), "'")}")
-#set page(
-  paper: "a4",
-  margin: (x: {margin_x}, y: 20mm),
-  header: context {{
-    if counter(page).get().first() > 1 [
-      #text(size: 8.5pt, fill: rgb("#64748B"))[{title_esc} #h(1fr) {date_str}]
-      #line(length: 100%, stroke: 0.4pt + rgb("#CBD5E1"))
-    ]
-  }},
-  footer: context [
-    #line(length: 100%, stroke: 0.4pt + rgb("#CBD5E1"))
-    #v(2pt)
-    #text(size: 8.5pt, fill: rgb("#64748B"))[Prepared by {Config.ASSISTANT_NAME} #h(1fr) Page #counter(page).display("1 of 1", both: true)]
-  ]
-)
-#set text(font: {font_spec}, size: 10pt, fill: rgb("#334155"))
-#set par(leading: 0.65em, justify: false)
-
-{header_block}'''
-    ]
-
-    if hero_img_path and hero_img_path.exists():
-        chunks.append(
-            f'#block(width: 100%, clip: true, radius: 5pt)[#image("{hero_img_path.name}", width: 100%)]\n#v(10pt)\n'
-        )
-
-    valid_gallery = [gp for gp in (gallery_img_paths or []) if gp and gp.exists()]
-    if valid_gallery:
-        chunks.append(
-            f'#text(size: 12pt, weight: "bold", fill: rgb("{c_acc}"))[Visual Gallery]\n'
-            '#v(2pt)\n#line(length: 100%, stroke: 0.75pt + rgb("#CBD5E1"))\n#v(6pt)\n'
-        )
-        if len(valid_gallery) == 1:
-            chunks.append(
-                f'#block(width: 100%, clip: true, radius: 5pt, stroke: 0.6pt + rgb("#CBD5E1"))[#image("{valid_gallery[0].name}", width: 100%)]\n#v(10pt)\n'
-            )
-        else:
-            img_cells = [
-                f'block(width: 100%, clip: true, radius: 5pt, stroke: 0.6pt + rgb("#CBD5E1"))[#image("{gp.name}", width: 100%)]'
-                for gp in valid_gallery[:4]
-            ]
-            chunks.append("#grid(columns: (1fr, 1fr), gutter: 10pt,\n  " + ",\n  ".join(img_cells) + "\n)\n#v(10pt)\n")
-
-    highlights = [h for h in (doc_data.get("highlights") or []) if isinstance(h, dict) and (h.get("label") or h.get("value"))][:3]
-    summary_label = "Abstract" if layout == "academic" else "Executive Summary"
-
-    if layout == "magazine" and exec_sum and highlights:
-        hl_cards = "".join(
-            f'#block(width: 100%, fill: rgb("{c_soft}"), inset: 8pt, radius: 4pt, stroke: (left: 2.5pt + rgb("{c_acc}")))['
-            f'#text(size: 7.5pt, fill: rgb("#64748B"))[{_typst_escape(str(h.get("label", "")))}] #linebreak() '
-            f'#text(size: 10.5pt, weight: "bold", fill: rgb("{c_pri}"))[{_typst_escape(str(h.get("value", "")))}]]\n#v(4pt)\n'
-            for h in highlights
-        )
-        chunks.append(
-            f'#grid(columns: (1.5fr, 1fr), gutter: 12pt,\n'
-            f'  block(width: 100%, fill: rgb("{c_soft}"), inset: 11pt, radius: 4pt)['
-            f'#text(size: 9.5pt, weight: "bold", fill: rgb("{c_acc}"))[OVERVIEW] #linebreak() #v(3pt) {_typst_rich_text(exec_sum)}],\n'
-            f'  block(width: 100%)[{hl_cards}]\n)\n#v(10pt)\n'
-        )
-    else:
-        if highlights:
-            cols = ", ".join(["1fr"] * len(highlights))
-            cards: list[str] = []
-            for h in highlights:
-                lbl = _typst_escape(str(h.get("label", "")))
-                val = _typst_escape(str(h.get("value", "")))
-                if layout == "minimal":
-                    cards.append(
-                        f'block(width: 100%, fill: rgb("{c_soft}"), inset: 9pt, radius: 10pt)['
-                        f'#text(size: 8pt, fill: rgb("#64748B"))[{lbl}] #linebreak() '
-                        f'#text(size: 11pt, weight: "bold", fill: rgb("{c_pri}"))[{val}]]'
-                    )
-                elif layout == "vibrant":
-                    cards.append(
-                        f'block(width: 100%, fill: rgb("{c_soft}"), stroke: (top: 2.5pt + rgb("{c_acc}")), inset: 10pt, radius: 5pt)['
-                        f'#text(size: 8pt, fill: rgb("#64748B"))[{lbl}] #linebreak() '
-                        f'#text(size: 11.5pt, weight: "bold", fill: rgb("{c_pri}"))[{val}]]'
-                    )
-                else:
-                    cards.append(
-                        f'block(width: 100%, fill: rgb("#F8FAFC"), stroke: 0.7pt + rgb("#CBD5E1"), inset: 10pt, radius: 3pt)['
-                        f'#text(size: 8pt, fill: rgb("#64748B"))[{lbl}] #linebreak() '
-                        f'#text(size: 11.5pt, weight: "bold", fill: rgb("{c_acc}"))[{val}]]'
-                    )
-            chunks.append(f"#grid(columns: ({cols}), gutter: 8pt,\n  " + ",\n  ".join(cards) + "\n)\n#v(10pt)\n")
-
-        if exec_sum:
-            if layout == "academic":
-                chunks.append(
-                    f'#block(width: 100%, stroke: 0.75pt + rgb("{c_pri}"), inset: 10pt)['
-                    f'#text(size: 9.5pt, weight: "bold", fill: rgb("{c_pri}"))[{summary_label}] #linebreak() #v(2pt) '
-                    f'{_typst_rich_text(exec_sum)}]\n#v(10pt)\n'
-                )
-            else:
-                chunks.append(
-                    f'#block(width: 100%, fill: rgb("{c_soft}"), stroke: (left: 3pt + rgb("{c_acc}")), inset: 10pt, radius: 3pt)['
-                    f'#text(size: 9.5pt, weight: "bold", fill: rgb("{c_pri}"))[{summary_label}] #linebreak() #v(2pt) '
-                    f'{_typst_rich_text(exec_sum)}]\n#v(10pt)\n'
-                )
-
-    for idx, sec in enumerate(doc_data.get("sections") or [], start=1):
-        if not isinstance(sec, dict):
-            continue
-        heading = str(sec.get("heading") or f"Section {idx}").strip()
-        if layout == "blueprint":
-            chunks.append(
-                f'#v(6pt)\n#block(width: 100%, fill: rgb("#F1F5F9"), inset: (x: 8pt, y: 5pt), stroke: (left: 3pt + rgb("{c_acc}")))['
-                f'#text(font: ("Menlo", "Courier New"), size: 11pt, weight: "bold", fill: rgb("{c_pri}"))[{idx:02d} // {_typst_escape(heading)}]]\n#v(4pt)\n'
-            )
-        elif layout == "vibrant":
-            chunks.append(
-                f'#v(6pt)\n#box(fill: rgb("{c_acc}"), inset: (x: 7pt, y: 2.5pt), radius: 9pt)[#text(size: 8.5pt, weight: "bold", fill: white)[{idx}]] '
-                f'#h(5pt) #text(size: 13pt, weight: "bold", fill: rgb("{c_pri}"))[{_typst_escape(heading)}]\n'
-                f'#v(2pt)\n#line(length: 100%, stroke: 0.8pt + rgb("{c_soft}"))\n#v(4pt)\n'
-            )
-        elif layout == "minimal":
-            chunks.append(
-                f'#v(8pt)\n#text(size: 12.5pt, weight: "bold", fill: rgb("{c_pri}"))[{_typst_escape(heading)}]\n#v(4pt)\n'
-            )
-        else:
-            chunks.append(
-                f'#v(6pt)\n#text(size: 13pt, weight: "bold", fill: rgb("{c_acc}"))[{idx}. {_typst_escape(heading)}]\n'
-                '#v(2pt)\n#line(length: 100%, stroke: 0.75pt + rgb("#CBD5E1"))\n#v(4pt)\n'
-            )
-        body = str(sec.get("body") or "").strip()
-        if body:
-            chunks.append(f"{_typst_rich_text(body)}\n#v(5pt)\n")
-
-        for b in (sec.get("bullets") or []):
-            bt = str(b or "").strip()
-            if bt:
-                chunks.append(f"- {_typst_rich_text(bt)}\n")
-        if sec.get("bullets"):
-            chunks.append("#v(4pt)\n")
-
-        for c in (sec.get("checklist") or []):
-            ct = str(c or "").strip()
-            if ct:
-                chunks.append(f"- ☐ {_typst_rich_text(ct)}\n")
-        if sec.get("checklist"):
-            chunks.append("#v(4pt)\n")
-
-        tbl = sec.get("table")
-        if isinstance(tbl, dict) and tbl.get("headers") and tbl.get("rows"):
-            headers = [str(h) for h in tbl["headers"]]
-            ncols = len(headers)
-            col_spec = ", ".join(["1fr"] * ncols)
-            if layout == "academic":
-                cell_items = [f'[#text(weight: "bold", fill: rgb("{c_pri}"), size: 9pt)[{_typst_escape(h)}]]' for h in headers]
-                t_fill = "none"
-                t_stroke = f'(x: none, y: (paint: rgb("{c_pri}"), thickness: 0.5pt))'
-            elif layout == "minimal":
-                cell_items = [f'[#text(weight: "bold", fill: rgb("{c_pri}"), size: 9pt)[{_typst_escape(h)}]]' for h in headers]
-                t_fill = f'(_, row) => if row == 0 {{ rgb("{c_soft}") }} else if calc.odd(row) {{ rgb("#F8FAFC") }} else {{ white }}'
-                t_stroke = "none"
-            else:
-                cell_items = [f'[#text(weight: "bold", fill: white, size: 9pt)[{_typst_escape(h)}]]' for h in headers]
-                t_fill = f'(_, row) => if row == 0 {{ rgb("{c_pri}") }} else if calc.odd(row) {{ rgb("#F8FAFC") }} else {{ white }}'
-                t_stroke = '0.5pt + rgb("#CBD5E1")'
-
-            for row in tbl["rows"]:
-                if not isinstance(row, list):
-                    continue
-                padded = [str(x) for x in row[:ncols]] + [""] * max(0, ncols - len(row))
-                for val in padded:
-                    cell_items.append(f'[#text(size: 9pt)[{_typst_rich_text(val)}]]')
-            chunks.append(
-                f'#v(4pt)\n#table(\n  columns: ({col_spec}),\n  inset: 6pt,\n  stroke: {t_stroke},\n'
-                f'  fill: {t_fill},\n  '
-                + ",\n  ".join(cell_items)
-                + "\n)\n#v(6pt)\n"
-            )
-
-        callout = str(sec.get("callout") or "").strip()
-        if callout:
-            chunks.append(
-                f'#block(width: 100%, fill: rgb("{c_soft}"), stroke: (left: 3pt + rgb("{c_acc}")), inset: 9pt, radius: 3pt)['
-                f'#text(size: 9.5pt, fill: rgb("{c_pri}"))[{_typst_rich_text(callout)}]]\n#v(6pt)\n'
-            )
-
-    typ_src = "".join(chunks)
-    if work_dir is not None:
-        typ_path = work_dir / "doc.typ"
-        typ_path.write_text(typ_src, encoding="utf-8")
-        typst.compile(str(typ_path), output=str(out_path))
-    else:
-        with tempfile.TemporaryDirectory() as tmpd:
-            typ_path = Path(tmpd) / "doc.typ"
-            typ_path.write_text(typ_src, encoding="utf-8")
-            typst.compile(str(typ_path), output=str(out_path))
 
 
 def _enrich_pdf_content(title: str, content: str) -> str:
@@ -715,7 +460,7 @@ def _download_web_images(query: str, count: int = 3, dest_dir: Path | None = Non
     saved: list[Path] = []
     slug = _slug(query, "image")
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
-    for idx, item in enumerate(hits, start=1):
+    for item in hits:
         if len(saved) >= target_n:
             break
         img_url = str(item.get("image") or item.get("thumbnail") or "").strip()
@@ -753,9 +498,9 @@ def search_images(query: str, count: int = 3) -> str:
 
 
 @tool(
-    "Ask the user 1-4 clickable multiple-choice (MCQ) questions in the Desktop App UI to clarify style, layout, depth, audience, or preferences before creating a customized PDF/report.",
+    "Ask the user 1-6 clickable multiple-choice (MCQ) questions in the Desktop App UI to clarify style, layout, depth, tech stack, scope, audience, or preferences before creating a PDF, coding project, report, or video.",
     {
-        "title": "Short card title, e.g. 'Customize Your PDF'",
+        "title": "Short card title, e.g. 'Customize Your PDF' or 'Project Setup'",
         "questions": "List of objects: [{\"question\": \"...\", \"options\": [\"Opt A\", \"Opt B\"], \"multi\": false}]",
     },
     category="files",
@@ -764,25 +509,25 @@ def ask_mcq(title: str, questions: list[dict]) -> str:
     import json
 
     clean_qs: list[dict] = []
-    for q in (questions or [])[:4]:
+    for q in (questions or [])[:6]:
         if not isinstance(q, dict):
             continue
         q_txt = str(q.get("question") or "").strip()
-        opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()][:5]
+        opts = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()][:6]
         if q_txt and len(opts) >= 2:
             clean_qs.append({"question": q_txt, "options": opts, "multi": bool(q.get("multi"))})
     if not clean_qs:
-        return "Error: Provide 1-4 valid questions, each with 2-5 options."
+        return "Error: Provide 1-6 valid questions, each with 2-6 options."
     payload = {"title": (title or "Customize Request").strip()[:80], "questions": clean_qs}
     return "[[JARVIS_MCQ:" + json.dumps(payload, ensure_ascii=False) + "]]"
 
 
 @tool(
-    "Create a formatted multi-page publication-grade vector PDF document (Typst engine with 5 topic-matched themes + Gemini research structuring + optional embedded images/gallery; saves to ~/Desktop/Jarvis_<title>.pdf by default).",
+    "Create a formatted multi-page publication-grade vector PDF document (LaTeX + Typst engines with 8 structurally distinct themes + Gemini research structuring + optional embedded images/gallery; saves to ~/Desktop/Jarvis_<title>.pdf by default).",
     {
         "title": "Document title",
         "content": "Full Markdown/text sections or draft notes to research, structure, and render into the PDF",
-        "design_style": "Optional layout theme: magazine | blueprint | academic | minimal | vibrant (leave blank to auto-match topic)",
+        "design_style": "Layout theme: academic_latex | textbook_latex | magazine | blueprint | executive | minimal | vibrant | dark (leave blank to auto-match topic)",
         "include_visual": "true = automatically fetch/generate and embed relevant visuals in the PDF (default false)",
         "image_paths": "Optional list of local image file paths (e.g. from search_images or generate_image) to embed as a visual gallery",
         "path": "Optional output PDF path",
@@ -799,6 +544,7 @@ def create_pdf(
 ) -> str:
     import tempfile
     from PIL import Image, ImageDraw
+    from . import pdf_designs
 
     out_path = _p(path) if path.strip() else Path.home() / "Desktop" / f"Jarvis_{_slug(title, 'document')}.pdf"
     if out_path.suffix.lower() != ".pdf":
@@ -806,54 +552,58 @@ def create_pdf(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     doc_data = _structure_pdf_with_gemini(title, content, design_style=design_style)
-    if doc_data is not None:
-        try:
-            with tempfile.TemporaryDirectory() as tmpd:
-                tmp_dir = Path(tmpd)
-                gallery_paths: list[Path] = []
-                for idx, raw_p in enumerate((image_paths or [])[:4], start=1):
-                    src_p = _p(str(raw_p or ""))
-                    if src_p.is_file():
-                        try:
-                            im = Image.open(src_p).convert("RGB")
-                            if im.width > 1400:
-                                nh = max(1, round(im.height * (1400 / float(im.width))))
-                                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
-                                im = im.resize((1400, nh), resample)
-                            dst = tmp_dir / f"gallery_{idx}.jpg"
-                            im.save(str(dst), format="JPEG", quality=88)
-                            gallery_paths.append(dst)
-                        except Exception:
-                            pass
+    if doc_data is None:
+        rich_md = _enrich_pdf_content(title, content)
+        doc_data = pdf_designs.fallback_doc_data(title, rich_md, design_style=design_style)
 
-                hero_path: Path | None = None
-                hero_prompt = str(doc_data.get("hero_image_prompt") or "").strip()
-                api_key = Config.GEMINI_API_KEY or Config.QA_LLM_API_KEY
-                if include_visual and not gallery_paths:
-                    if hero_prompt and api_key:
-                        img_b, _, _ = _gemini_generate_image_bytes(hero_prompt, api_key, aspect_ratio="16:9")
-                        if img_b:
-                            hero_path = tmp_dir / "hero.png"
-                            hero_path.write_bytes(img_b)
-                    if hero_path is None:
-                        gallery_paths = _download_web_images(title, count=2, dest_dir=tmp_dir)
-                _render_typst_pdf(
-                    out_path,
-                    doc_data,
-                    hero_img_path=hero_path,
-                    gallery_img_paths=gallery_paths,
-                    work_dir=tmp_dir,
-                )
-            return f"Saved PDF to {out_path}"
-        except Exception:
-            pass
+    try:
+        with tempfile.TemporaryDirectory() as tmpd:
+            tmp_dir = Path(tmpd)
+            gallery_paths: list[Path] = []
+            for idx, raw_p in enumerate((image_paths or [])[:4], start=1):
+                src_p = _p(str(raw_p or ""))
+                if src_p.is_file():
+                    try:
+                        im = Image.open(src_p).convert("RGB")
+                        if im.width > 1400:
+                            nh = max(1, round(im.height * (1400 / float(im.width))))
+                            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+                            im = im.resize((1400, nh), resample)
+                        dst = tmp_dir / f"gallery_{idx}.jpg"
+                        im.save(str(dst), format="JPEG", quality=88)
+                        gallery_paths.append(dst)
+                    except Exception:
+                        pass
+
+            hero_path: Path | None = None
+            hero_prompt = str(doc_data.get("hero_image_prompt") or "").strip()
+            api_key = Config.GEMINI_API_KEY or Config.QA_LLM_API_KEY
+            if include_visual and not gallery_paths:
+                if hero_prompt and api_key:
+                    img_b, _, _ = _gemini_generate_image_bytes(hero_prompt, api_key, aspect_ratio="16:9")
+                    if img_b:
+                        hero_path = tmp_dir / "hero.png"
+                        hero_path.write_bytes(img_b)
+                if hero_path is None:
+                    gallery_paths = _download_web_images(title, count=2, dest_dir=tmp_dir)
+            engine_used = pdf_designs.render_pdf(
+                out_path,
+                doc_data,
+                design_style=design_style,
+                hero_img_path=hero_path,
+                gallery_img_paths=gallery_paths,
+                work_dir=tmp_dir,
+            )
+        return f"Saved PDF ({engine_used}) to {out_path}"
+    except Exception as e:
+        print(f"[pdf] multi-engine render failed ({e}); falling back to ReportLab", file=sys.stderr)
 
     rich_content = _enrich_pdf_content(title, content)
     try:
         _render_vector_pdf(out_path, title, rich_content)
         return f"Saved PDF to {out_path}"
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[pdf] ReportLab render failed ({e}); falling back to raster", file=sys.stderr)
 
     W, H = 1240, 1754  # A4 at 150 DPI fallback raster renderer
     margin = 96
@@ -1102,7 +852,6 @@ def _prepare_video_frame(raw_bytes: bytes | None, caption: str, idx: int, total:
     category="files",
 )
 def generate_video(prompt: str, scenes: int = 3, duration_sec: int = 9, voiceover: bool = True, path: str = "") -> str:
-    import json
     import tempfile
 
     ffmpeg_bin = shutil.which("ffmpeg")

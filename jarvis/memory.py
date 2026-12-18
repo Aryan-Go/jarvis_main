@@ -316,16 +316,6 @@ def get_session_messages(session_id: str, limit: int = 120) -> list[dict]:
         ]
 
 
-def rename_session(session_id: str, title: str) -> None:
-    sid = (session_id or "").strip()
-    clean_title = re.sub(r"\s+", " ", (title or "")).strip()[:80]
-    if not sid or not clean_title:
-        return
-    with _lock:
-        _db.execute("UPDATE sessions SET title = ? WHERE id = ?", (clean_title, sid))
-        _db.commit()
-
-
 def delete_session(session_id: str) -> None:
     sid = (session_id or "").strip()
     if not sid:

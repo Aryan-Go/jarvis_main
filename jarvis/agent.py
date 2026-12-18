@@ -7,6 +7,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable
 import uuid
@@ -15,6 +16,35 @@ from . import learning, llm, memory, policy
 from .config import Config
 from .prompts import system_prompt
 from .tools import TOOLS, run_tool
+
+@dataclass
+class PlanStep:
+    text: str
+    done: bool = False
+
+
+def _render_plan(plan: list[PlanStep], step_idx: int, queries: list[str]) -> str:
+    """Render the plan with live progress markers for injection into the system prompt."""
+    if not plan:
+        return ""
+    lines = []
+    for i, s in enumerate(plan):
+        if s.done or i < step_idx:
+            mark = "[done]"
+        elif i == step_idx:
+            mark = "[now] "
+        else:
+            mark = "[todo]"
+        lines.append(f"{i + 1}. {mark} {s.text}")
+    text = "\n\n[Execution Plan]\n" + "\n".join(lines)
+    if queries:
+        text += "\n[Clean Search Queries]: " + ", ".join(queries)
+    text += (
+        "\nFollow the plan step by step. Run `[now]` now, then continue until every step is [done]. "
+        "Never claim a step succeeded unless a tool returned output proving it."
+    )
+    return text
+
 
 # confirm(tool_name, args) -> bool
 ConfirmFn = Callable[[str, dict], bool]
@@ -41,6 +71,52 @@ def _make_call(name: str, args: dict | str) -> SimpleNamespace:
         type="function",
         function=SimpleNamespace(name=name, arguments=args_str),
     )
+
+
+def _calls_payload(calls: list) -> list[dict]:
+    return [
+        {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
+        for c in calls
+    ]
+
+
+def _scan_balanced_call(content: str, open_idx: int) -> int | None:
+    """Return index of matching ')' for '(' at `open_idx`, respecting quoted strings and escapes."""
+    depth = 0
+    i = open_idx
+    n = len(content)
+    quote: str | None = None
+    while i < n:
+        ch = content[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if len(quote) == 3:
+                if content[i:i + 3] == quote:
+                    quote = None
+                    i += 3
+                    continue
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if content[i:i + 3] in ('"""', "'''"):
+            quote = content[i:i + 3]
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
 
 
 def _extract_fallback_calls(content: str) -> list[SimpleNamespace]:
@@ -84,18 +160,36 @@ def _extract_fallback_calls(content: str) -> list[SimpleNamespace]:
     if results:
         return results
 
-    # Fallback: look for python-style function call syntax e.g. func(arg1="val")
+    # Fallback: string-aware balanced scan for python-style function calls e.g. func(arg1="val") or func({...})
     tool_names = set(TOOLS.keys())
-    py_pattern = r"\b(" + "|".join(re.escape(k) for k in tool_names) + r")\s*\((.*?)\)"
-    for m in re.finditer(py_pattern, content, re.DOTALL):
-        call_str = m.group(0)
+    head_re = re.compile(r"\b(" + "|".join(re.escape(k) for k in sorted(tool_names, key=len, reverse=True)) + r")\s*\(")
+    pos = 0
+    while pos < len(content):
+        m = head_re.search(content, pos)
+        if not m:
+            break
+        open_idx = m.end() - 1
+        close_idx = _scan_balanced_call(content, open_idx)
+        if close_idx is None:
+            pos = m.end()
+            continue
+        call_str = content[m.start():close_idx + 1]
+        pos = close_idx + 1
         try:
             parsed = ast.parse(call_str).body[0]
             if isinstance(parsed, ast.Expr) and isinstance(parsed.value, ast.Call):
                 name = parsed.value.func.id
-                args = {}
+                args: dict = {}
+                if parsed.value.args and len(parsed.value.args) == 1 and not parsed.value.keywords:
+                    try:
+                        val = ast.literal_eval(parsed.value.args[0])
+                        if isinstance(val, dict):
+                            args = val
+                    except Exception:
+                        pass
                 for kw in parsed.value.keywords:
-                    args[kw.arg] = ast.literal_eval(kw.value)
+                    if kw.arg:
+                        args[kw.arg] = ast.literal_eval(kw.value)
                 results.append(_make_call(name, args))
         except Exception:
             pass
@@ -103,18 +197,10 @@ def _extract_fallback_calls(content: str) -> list[SimpleNamespace]:
     return results
 
 
-_CORE_TOOLS = {
-    "open_app", "focus_app", "app_search", "quit_app", "list_running_apps",
-    "system_status", "volume", "music_control",
-    "web_search", "open_in_browser", "get_weather", "set_timer", "create_reminder",
-    "remember_fact", "recall", "run_shell", "run_applescript", "run_python", "show_notification", "check_local_capability",
-    "ui_automate", "inspect_screen", "run_ui_actions", "verify_screen_state",
-}
-
 _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "email": ("email", "mail", "inbox", "unread", "gmail", "outlook", "reply", "subject"),
     "messaging": ("whatsapp", "imessage", "message", "text", "chat", "contact", "phone", "send to", "dm"),
-    "files": ("file", "folder", "directory", "desktop", "download", "document", "pdf", "create pdf", "export pdf", "save as pdf", "docx", "read", "write", "copy", "move", "delete", "trash", "search file", "generate image", "create image", "image", "diagram", "draw", "picture", "video", "animation", "clip", "reel", "storyboard", "mp4", "gif", "spreadsheet", "xlsx", "csv", "chart", "plot", "python", "script"),
+    "files": ("file", "folder", "directory", "desktop", "download", "document", "pdf", "create pdf", "export pdf", "save as pdf", "docx", "read", "write", "copy", "move", "delete", "trash", "search file", "generate image", "create image", "image", "diagram", "draw", "picture", "video", "animation", "clip", "reel", "storyboard", "mp4", "gif", "spreadsheet", "xlsx", "csv", "chart", "plot", "python", "script", "vscode", "vs code", "ghostty", "command code", "cmd", "code", "coding", "refactor", "debug", "implement", "function", "class", "program"),
     "computer": ("screen", "screenshot", "click", "type", "press", "key", "shortcut", "scroll", "mouse", "drag", "menu", "look", "see", "window", "button", "ocr", "permission"),
     "productivity": ("reminder", "calendar", "event", "schedule", "meeting", "note", "notes", "timer", "alarm", "briefing", "todo"),
     "media": ("music", "song", "track", "spotify", "play", "pause", "next", "previous", "resume", "album", "playlist", "artist", "youtube"),
@@ -126,8 +212,42 @@ _CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 
 _MINIMAL_OLLAMA_TOOLS = {
-    "open_app", "focus_app", "ui_automate", "open_in_browser", "open_urls_in_browser", "web_search", "remember_fact",
+    "open_app", "focus_app", "ui_automate", "open_in_browser", "web_search", "remember_fact",
 }
+_CLOUD_CORE_TOOLS = {
+    "open_app", "focus_app", "app_search", "quit_app", "list_running_apps", "list_installed_apps",
+    "check_local_capability", "system_status", "volume", "music_control", "set_directory",
+    "run_shell", "run_applescript", "run_python", "read_file", "write_file", "list_folder",
+    "search_files", "move_file", "copy_file", "trash_file", "open_path", "make_folder",
+    "web_search", "open_in_browser", "open_urls_in_browser", "inspect_browser_dom",
+    "get_weather", "set_timer", "create_reminder", "remember_fact", "recall",
+    "ui_automate", "inspect_screen", "run_ui_actions", "verify_screen_state",
+    "look_at_screen", "click_text", "type_text", "press_keys", "read_screen_text",
+    "ask_mcq", "show_notification", "open_project_in_vscode", "write_code_in_vscode",
+}
+_CODING_EXTRA_TOOLS = {
+    "run_shell", "set_directory", "read_file", "list_folder", "write_file",
+    "ask_mcq", "open_project_in_vscode", "write_code_in_vscode", "run_command_code", "run_in_visible_terminal",
+}
+
+_CODING_TASK_RE = re.compile(
+    r"\b(?:implement|new\s+feature|add\s+(?:a\s+)?feature|write\s+(?:the\s+)?code|coding|"
+    r"vs\s*code|vscode|swift|xcode|refactor|fix\s+(?:the\s+)?bug|debug|compile|"
+    r"build\s+(?:the\s+)?app|reinstall\s+(?:the\s+)?app|command\s+code)\b",
+    re.I,
+)
+
+
+def _is_coding_task(user_text: str) -> bool:
+    return bool(_CODING_TASK_RE.search(user_text or ""))
+
+# Text that implies a shell/CLI/path task and must always see run_shell + set_directory.
+_SHELL_TASK_RE = re.compile(
+    r"\b(shell|terminal|bash|zsh|script|applescript|command line|brew|pip|python|git|npm|node|swift|"
+    r"xcodebuild|make|cd|ls|pwd|cat|mkdir|grep|build|compile|run)\b"
+    r"|(?:^|\s)(?:~/|/Users/|/opt/|/usr/|\./|\.\./)",
+    re.I,
+)
 
 _FAILURE_SIGNALS = (
     "not found",
@@ -152,6 +272,7 @@ _ACTION_REQUEST_VERBS = (
     "volume", "mute", "screenshot", "remind", "timer", "email", "message",
     "whatsapp", "create", "delete", "move", "verify", "check", "turn on", "turn off",
     "set up", "setup", "install", "configure", "download", "connect", "run", "execute", "ping",
+    "cd", "pwd", "ls", "git", "make", "swift", "npm", "build", "compile", "navigate",
 )
 
 
@@ -177,7 +298,7 @@ _CLAIMS_ACTION_PHRASES = (
     "opening ", "searching ", "playing ", "clicking ", "typing ", "sending ",
     "navigating ", "switching to ", "launching ", "please wait", "i'll open",
     "i will open", "i have opened", "is now open", "has been opened",
-    "started playing",
+    "started playing", "[executed tool:",
 )
 
 _ASKS_PERMISSION_PHRASES = (
@@ -202,9 +323,17 @@ def _asks_permission(text: str) -> bool:
     return any(p in low for p in _ASKS_PERMISSION_PHRASES)
 
 
+_PROMISES_WORK_RE = re.compile(
+    r"\b(?:i will|i'll|i am going to|i'm going to|let me)\s+(?:now\s+)?"
+    r"(?:add|implement|create|write|edit|update|fix|build|run|install|uninstall|reinstall|integrate|check|inspect|open|search|find|restore|continue|proceed|move|start)\b"
+    r"|\b(?:i am|i'm|and am)\s+ready\s+to\s+(?:implement|add|integrate|restore|build|run|continue|proceed|write|fix)\b",
+    re.I,
+)
+
+
 def _promises_more_work(text: str) -> bool:
     low = (text or "").strip().lower()
-    return any(p in low for p in _INCOMPLETE_PROMISE_PHRASES)
+    return any(p in low for p in _INCOMPLETE_PROMISE_PHRASES) or bool(_PROMISES_WORK_RE.search(low))
 
 
 _UI_ACTION_TOOLS = {
@@ -218,6 +347,7 @@ _VERIFY_TOOLS = {
 
 _FILE_GEN_TOOLS = {
     "create_pdf", "generate_image", "search_images", "generate_video", "run_python", "write_file",
+    "open_project_in_vscode", "write_code_in_vscode", "run_command_code", "run_in_visible_terminal",
 }
 
 _MEDIA_FILE_PATH_RE = re.compile(
@@ -317,19 +447,26 @@ def _select_tool_specs(user_text: str, extra_categories: set[str] | None = None)
         if any(low.startswith(p) for p in _SIMPLE_QA_PREFIXES) or not _looks_like_action_request(user_text):
             return []
 
-    if not (llm.will_use_ollama() or Config.LLM_PROVIDER == "groq"):
+    compact_provider = llm.will_use_ollama() or Config.LLM_PROVIDER in ("groq", "cerebras")
+    if not compact_provider and not matched_cats:
         return [t.openai_spec() for t in TOOLS.values()]
 
-    chosen: set[str] = set(_MINIMAL_OLLAMA_TOOLS)
+    chosen: set[str] = set(_MINIMAL_OLLAMA_TOOLS if compact_provider else _CLOUD_CORE_TOOLS)
+    if _is_coding_task(user_text):
+        chosen.update(_CODING_EXTRA_TOOLS)
     for cat in matched_cats:
         for name, t in TOOLS.items():
             if t.category == cat:
                 chosen.add(name)
     if "web" in matched_cats or "computer" in matched_cats:
         chosen.add("inspect_browser_dom")
-    if not re.search(r"\b(shell|terminal|bash|zsh|script|applescript|command line|brew|pip|python|git)\b", low):
+    if compact_provider and not _SHELL_TASK_RE.search(low) and not _is_coding_task(user_text):
         chosen.discard("run_shell")
         chosen.discard("run_applescript")
+        chosen.discard("set_directory")
+    elif _SHELL_TASK_RE.search(low) or _is_coding_task(user_text):
+        chosen.add("run_shell")
+        chosen.add("set_directory")
     return [TOOLS[n].openai_spec() for n in sorted(chosen) if n in TOOLS]
 
 
@@ -337,14 +474,18 @@ _CONDITIONAL_RE = re.compile(r"\b(?:if|unless|when|whenever|otherwise)\b", re.I)
 
 
 def _needs_pre_plan(user_text: str, active_tools: list[dict], use_qa_model: bool) -> bool:
-    """Return True only when a task spans 2+ tool categories or has conditional laptop+app logic."""
+    """Return True only for genuinely complex multi-domain, conditional, or shell/coding workflows."""
+    if Config.AGENT_FAST_MODE:
+        return False
     if not active_tools or use_qa_model:
         return False
     low = (user_text or "").strip().lower()
     if _CONDITIONAL_RE.search(low):
         return True
+    if _SHELL_TASK_RE.search(low):
+        return True
     matched_cats = set(_match_categories(low))
-    return len(matched_cats) >= 2
+    return len(matched_cats) >= 3
 
 
 def _plan_task_with_ai(user_text: str) -> dict | None:
@@ -356,11 +497,16 @@ def _plan_task_with_ai(user_text: str) -> dict | None:
         "You are a fast macOS task planner. Pick the FASTEST, fewest-step, minimum-credit execution strategy "
         "across laptop/system actions, files, browsers, and apps (prefer batching, direct URLs, CLI/AppleScript over slow GUI).\n"
         f"Available tool categories: {cats_list}\n"
-        'Output ONLY valid JSON: {"steps": ["step 1", "step 2"], "categories": ["system", "web"], "search_queries": ["clean query"]}\n'
+        'Output ONLY valid JSON: {"steps": ["step 1", "step 2"], "categories": ["system", "web"], "search_queries": ["clean query"], '
+        '"clarifying_questions": []}\n'
         "Rules:\n"
         "1) Include any intermediate laptop checks or settings (battery, volume, brightness, files, reminders, etc.) in steps & categories.\n"
         "2) Keep search_queries strictly clean plain text (never UI words like 'search bar', 'click', 'press enter', or JSON).\n"
-        "3) Emit 1-5 concise steps and only needed categories."
+        "3) Emit 1-5 concise steps and only needed categories.\n"
+        "4) Populate clarifying_questions (up to 4 items of {\"question\": \"...\", \"options\": [\"A\", \"B\"], \"multi\": false}) "
+        "ONLY when the request is genuinely ambiguous/underspecified (e.g., building a project/app/script or creating a custom PDF/report/video "
+        "without specifying style, stack, audience, or scope). Leave clarifying_questions as [] for clear direct commands (playing music, "
+        "opening apps, checking status, running a known command) or when 'My preferences:' is already present."
     )
     try:
         res = llm.chat_json(
@@ -393,13 +539,27 @@ def _plan_task_with_ai(user_text: str) -> dict | None:
         if cleaned and not ui_controller._looks_like_ui_noise(cleaned):
             queries.append(cleaned)
 
-    if not steps and not categories:
+    raw_cqs = res.get("clarifying_questions")
+    clarifying_questions: list[dict] = []
+    for cq in (raw_cqs if isinstance(raw_cqs, list) else [])[:4]:
+        if not isinstance(cq, dict):
+            continue
+        q_txt = str(cq.get("question") or "").strip()
+        opts = [str(o).strip() for o in (cq.get("options") or []) if str(o).strip()][:5]
+        if q_txt and len(opts) >= 2:
+            clarifying_questions.append({"question": q_txt, "options": opts, "multi": bool(cq.get("multi"))})
+
+    if not steps and not categories and not clarifying_questions:
         return None
-    return {"steps": steps, "categories": categories, "search_queries": queries}
+    return {
+        "steps": steps,
+        "categories": categories,
+        "search_queries": queries,
+        "clarifying_questions": clarifying_questions,
+    }
 
 
 _QA_OUTPUT_HINTS = ("pdf", "image", "diagram", "picture", "draw", "chart", "illustration", "planner", "roadmap", "report", "video", "animation", "clip", "reel", "storyboard", "mp4", "gif")
-_NON_QA_CATS = {"email", "messaging", "computer", "productivity", "media", "web", "system"}
 _NON_QA_ACTION_RE = re.compile(
     r"\b(?:open|launch|focus|quit|close|spotify|brave|chrome|safari|arc|whatsapp|imessage|"
     r"email|gmail|outlook|volume|brightness|click|type|press|play|terminal|shell|run|"
@@ -433,31 +593,98 @@ def _is_pure_gemini_research(user_text: str) -> bool:
 
 
 def _needs_gemini_research(user_text: str, use_qa_model: bool) -> bool:
-    """True for hybrid tasks: find/research info with Gemini FIRST, then execute Mac actions with Groq."""
-    if use_qa_model:
+    """True for hybrid tasks: find/research info with Gemini FIRST, then execute Mac actions."""
+    if Config.AGENT_FAST_MODE or use_qa_model:
         return False
     t = (user_text or "").strip()
     return bool(_RESEARCH_INTENT_RE.search(t) and _COMPUTER_EXEC_RE.search(t))
 
 
+def _gather_live_research(query: str) -> tuple[str, list[str]]:
+    """Run live web/news search and Gemini Google Search grounding in parallel, then merge results."""
+    import concurrent.futures
+    from .tools import web
+
+    q_txt = (query or "").strip()
+    if not q_txt:
+        return "", []
+
+    recency = web._detect_recency(q_txt)
+    recency_hint = (
+        "focus on developments from the past 24 hours"
+        if recency == "day"
+        else "focus on developments from the past 7 days and latest updates"
+        if recency == "week"
+        else ""
+    )
+
+    web_ctx = ""
+    grounded_ctx = ""
+    urls: list[str] = []
+    seen_urls: set[str] = set()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_web = pool.submit(web.live_search_bundle, q_txt, 6, recency)
+        f_gem = pool.submit(llm.gemini_grounded_search, q_txt, recency_hint)
+        try:
+            web_ctx = (f_web.result(timeout=20) or "").strip()
+        except Exception:
+            web_ctx = ""
+        try:
+            g_res = f_gem.result(timeout=22)
+            if isinstance(g_res, dict):
+                grounded_ctx = str(g_res.get("text") or "").strip()
+                for u_obj in g_res.get("urls") or []:
+                    u = str((u_obj or {}).get("url") or "").strip()
+                    if u.startswith(("http://", "https://")) and u not in seen_urls:
+                        seen_urls.add(u)
+                        urls.append(u)
+        except Exception:
+            pass
+
+    for u_match in re.findall(r"https?://[^\s\"'<>]+", web_ctx):
+        u_clean = u_match.rstrip(".,;:!?)")
+        if u_clean not in seen_urls:
+            seen_urls.add(u_clean)
+            urls.append(u_clean)
+        if len(urls) >= 8:
+            break
+
+    blocks: list[str] = []
+    if web_ctx:
+        blocks.append(f"[Live Web & News Search]\n{web_ctx[:3000]}")
+    if grounded_ctx:
+        blocks.append(f"[Gemini Live Google Search Grounding]\n{grounded_ctx[:3000]}")
+    if not blocks:
+        return "", urls
+    return "[Merged Live Web + Gemini Grounded Context]\n" + "\n\n".join(blocks), urls[:8]
+
+
 def _research_with_gemini(user_text: str) -> dict | None:
-    """Use Gemini (thinking/research brain) to gather info, URLs, target queries & multi-app steps for Groq."""
+    """Gather live web + Gemini grounded results, then ask Gemini to synthesize URLs, notes & Mac steps."""
+    import datetime as dt
     from .tools import ui_controller
 
+    merged_ctx, live_urls = _gather_live_research(user_text)
+    today = dt.datetime.now().strftime("%Y-%m-%d")
     sys_msg = (
-        "You are Jarvis's thinking & research brain. The user wants information/research AND macOS actions "
+        f"Today's date is {today}. You are Jarvis's thinking & research brain. The user wants up-to-date research AND macOS actions "
         "(which may switch across multiple browsers and desktop apps).\n"
         'Output ONLY valid JSON: {"summary": "2-3 concise sentences", "urls": ["https://..."], '
         '"steps": ["step 1", "step 2"], "target_queries": ["clean item or playlist name"], "notes": "key points"}\n'
         "Rules:\n"
-        "1) Break down ALL steps across browsers AND/OR desktop apps in order (e.g. if user wants to find a study playlist "
+        "1) Synthesize BOTH the live web/news search results and Gemini grounded findings provided below — include recent facts & dates.\n"
+        "2) Break down ALL steps across browsers AND/OR desktop apps in order (e.g. if user wants to find a study playlist "
         "and play it on Spotify, put the exact playlist name in target_queries and put open Spotify -> search -> play in steps).\n"
-        "2) Provide up to 5 accurate, reputable https:// URLs only if websites/links are helpful or requested.\n"
-        "3) Keep target_queries strictly clean plain-text names (never UI words)."
+        "3) Provide up to 5 accurate, reputable https:// URLs (prefer verified URLs from the live search context) only if websites/links are helpful or requested.\n"
+        "4) Keep target_queries strictly clean plain-text names (never UI words)."
     )
+    user_payload = (user_text or "").strip()
+    if merged_ctx:
+        user_payload += f"\n\n{merged_ctx}"
     try:
         reply = llm.chat(
-            [{"role": "system", "content": sys_msg}, {"role": "user", "content": (user_text or "").strip()}],
+            [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_payload}],
             tools=None,
             use_qa=True,
         )
@@ -468,10 +695,10 @@ def _research_with_gemini(user_text: str) -> dict | None:
         return None
 
     summary = re.sub(r"\s+", " ", str(parsed.get("summary") or "")).strip()[:600]
-    notes = re.sub(r"\s+", " ", str(parsed.get("notes") or "")).strip()[:800]
+    notes = re.sub(r"\s+", " ", str(parsed.get("notes") or "")).strip()[:1000]
     raw_urls = parsed.get("urls") if isinstance(parsed.get("urls"), list) else []
     urls: list[str] = []
-    for u in raw_urls:
+    for u in list(raw_urls) + live_urls:
         us = str(u or "").strip()
         if re.match(r"^https?://[^\s\"'<>]+$", us, re.I) and us not in urls:
             urls.append(us)
@@ -502,7 +729,7 @@ def _should_use_qa_model(user_text: str, active_tools: list[dict]) -> bool:
 
 def _truncate_tool_result(result: str) -> str:
     """Cap tool output stored in conversation history so multi-step runs stay within model token limits."""
-    limit = 1200 if (Config.LLM_PROVIDER == "groq" or llm.will_use_ollama()) else 4000
+    limit = max(500, int(Config.TOOL_RESULT_CHARS or 4000))
     txt = str(result or "")
     if len(txt) <= limit:
         return txt
@@ -538,8 +765,8 @@ def _compact_messages_for_budget(msgs: list[dict], max_chars: int = 16000) -> li
         shrunk: list[dict] = []
         for idx, m in enumerate(rest):
             item = dict(m)
-            if idx < len(rest) - 1 and item.get("role") in ("tool", "assistant") and len(str(item.get("content") or "")) > 400:
-                item["content"] = str(item["content"])[:400] + "\n...[truncated]"
+            if idx < len(rest) - 1 and item.get("role") in ("tool", "assistant") and len(str(item.get("content") or "")) > 1200:
+                item["content"] = str(item["content"])[:1200] + "\n...[truncated]"
             shrunk.append(item)
         rest = shrunk
 
@@ -547,10 +774,12 @@ def _compact_messages_for_budget(msgs: list[dict], max_chars: int = 16000) -> li
 
 
 def _budget_chars() -> int:
+    if Config.CONTEXT_CHARS and Config.CONTEXT_CHARS > 0:
+        return Config.CONTEXT_CHARS
     if llm.will_use_ollama():
         return 10000
-    if Config.LLM_PROVIDER == "groq":
-        return 14000
+    if Config.LLM_PROVIDER in ("groq", "cerebras"):
+        return 5000
     return 32000
 
 
@@ -629,7 +858,6 @@ class Agent:
             self.session_id = existing[0]["id"] if existing else memory.create_session("New Chat")["id"]
         # Seed with the recent turns from this session for continuity
         self.messages: list[dict] = memory.recent_history(self.history_turns * 2, session_id=self.session_id)
-        self.tool_specs = [t.openai_spec() for t in TOOLS.values()]
         self._cancel = threading.Event()
         self.last_ran_tools: bool = False
         self.last_failed: bool = False
@@ -662,18 +890,15 @@ class Agent:
         except Exception:
             pass
 
-    def is_cancelled(self) -> bool:
-        return self._cancel.is_set()
-
     def reset(self):
         self.messages = []
 
-    def _needs_confirm(self, name: str) -> bool:
+    def _needs_confirm(self, name: str, args: dict | None = None) -> bool:
         if Config.CONFIRM_MODE == "never":
             return False
         if Config.CONFIRM_MODE == "always":
             return True
-        return TOOLS[name].dangerous if name in TOOLS else True
+        return policy.is_destructive_delete(name, args)
 
     def _trim(self):
         # keep the conversation bounded; cut only at user-message boundaries so tool pairs stay intact
@@ -688,7 +913,6 @@ class Agent:
         self.last_failed = False
         self.last_cancelled = False
         llm.reset_usage()
-        prev_messages = list(self.messages)
         try:
             self.messages.append({"role": "user", "content": user_text})
             self._trim()
@@ -705,6 +929,40 @@ class Agent:
                 memory.log("user", user_text, self.channel, session_id=self.session_id)
                 memory.log("assistant", fast, self.channel, session_id=self.session_id)
                 return fast
+
+            # 1-Layer Direct Vision + AX Brain (Freefall/Skydive-style) for universal desktop/UI tasks:
+            # Handles Split View, hover-only buttons, dragging, Spotify, browser UI, and any Mac app
+            # in ONE direct Vision+AX streaming loop without 4-layer tool-router overhead!
+            _DIRECT_UI_RE = re.compile(
+                r"\b(?:split\s+view|tile|side\s+by\s+side|hover|drag|click|double\s+click|"
+                r"play\s+(?:the\s+)?(?:first|second|next|song|music|track)|"
+                r"open\s+.+\s+and\s+(?:play|click|type|tile|split))\b",
+                re.I,
+            )
+            _MULTI_TAB_RESEARCH_RE = re.compile(
+                r"\b(?:research|intensive|multiple\s+tabs|all\s+(?:the\s+)?tabs|articles?|resources?|google|websites?|links?)\b",
+                re.I,
+            )
+            if (
+                Config.DIRECT_VISION_BRAIN
+                and _DIRECT_UI_RE.search(user_text or "")
+                and not _MULTI_TAB_RESEARCH_RE.search(user_text or "")
+                and not _is_coding_task(user_text)
+                and not _SHELL_TASK_RE.search(user_text or "")
+            ):
+                from . import direct_brain
+
+                self.on_event("tool_call", {"name": "direct_brain", "args": {"goal": user_text}, "summary": user_text[:60]})
+                direct_ans = direct_brain.run_direct(user_text, max_turns=6, cancel_event=self._cancel)
+                policy.audit("direct_brain", {"goal": user_text}, direct_ans)
+                self.on_event("tool_result", {"name": "direct_brain", "result": direct_ans})
+                self.messages.append({"role": "assistant", "content": direct_ans})
+                self.last_ran_tools = True
+                self.last_cancelled = self._cancel.is_set() or direct_ans == "Stopped."
+                self.last_failed = False
+                memory.log("user", user_text, self.channel, session_id=self.session_id)
+                memory.log("assistant", direct_ans, self.channel, session_id=self.session_id)
+                return direct_ans
             active_tools = _select_tool_specs(user_text)
             use_qa_model = _should_use_qa_model(user_text, active_tools)
             if use_qa_model:
@@ -737,6 +995,9 @@ class Agent:
             picked = learning.select_best_model(query_class, candidates)
             preferred_model = picked[1] if picked else None
             plan_note = ""
+            plan: list[PlanStep] = []
+            plan_queries: list[str] = []
+            step_idx = 0
             if _needs_gemini_research(user_text, use_qa_model) and not self._cancel.is_set():
                 research = _research_with_gemini(user_text)
                 if research and not self._cancel.is_set():
@@ -788,7 +1049,9 @@ class Agent:
                         parts.append("[Researched Queries/Targets]: " + ", ".join(research["target_queries"]))
                     if research["notes"]:
                         parts.append(f"Notes: {research['notes']}")
-                    if research["summary"] or research["urls"]:
+                    from .tools import web as web_tools
+                    has_recency = bool(web_tools._detect_recency(user_text))
+                    if (research["summary"] or research["urls"]) and not has_recency:
                         active_tools = [
                             t for t in active_tools
                             if t.get("function", {}).get("name") != "web_search"
@@ -805,17 +1068,56 @@ class Agent:
             elif _needs_pre_plan(user_text, active_tools, use_qa_model) and not self._cancel.is_set():
                 task_plan = _plan_task_with_ai(user_text)
                 if task_plan and not self._cancel.is_set():
+                    cqs = task_plan.get("clarifying_questions") or []
+                    if cqs and "my preferences:" not in (user_text or "").lower() and "ask_mcq" in TOOLS:
+                        mcq_res = run_tool("ask_mcq", {"title": "Quick Questions Before I Start", "questions": cqs})
+                        if str(mcq_res or "").startswith("[[JARVIS_MCQ:"):
+                            final = f"Pick your preferences below and click Submit so I can execute this accurately:\n{mcq_res}"
+                            self.messages.append({"role": "assistant", "content": final})
+                            policy.audit("ask_mcq", {"questions": cqs}, mcq_res)
+                            memory.log("user", user_text, self.channel, session_id=self.session_id)
+                            memory.log("assistant", final, self.channel, session_id=self.session_id)
+                            return final
                     if task_plan["categories"]:
                         active_tools = _select_tool_specs(user_text, extra_categories=set(task_plan["categories"]))
                     if task_plan["steps"]:
+                        plan = [PlanStep(text=s) for s in task_plan["steps"]]
+                        plan_queries = task_plan.get("search_queries", []) or []
                         self.on_event(
                             "plan",
-                            {"steps": task_plan["steps"], "search_queries": task_plan.get("search_queries", [])},
+                            {"steps": task_plan["steps"], "current": 0, "search_queries": plan_queries},
                         )
-                        lines = "\n".join(f"- {s}" for s in task_plan["steps"])
-                        plan_note = f"\n\n[Execution Plan]\n{lines}"
-                        if task_plan.get("search_queries"):
-                            plan_note += "\n[Clean Search Queries]: " + ", ".join(task_plan["search_queries"])
+
+            from .tools import web as web_tools
+            if use_qa_model and not self._cancel.is_set() and (
+                _is_pure_gemini_research(user_text) or bool(web_tools._detect_recency(user_text))
+            ):
+                live_merged, _ = _gather_live_research(user_text)
+                if live_merged:
+                    plan_note += (
+                        "\n\n" + live_merged
+                        + "\nSynthesize BOTH the live web/news results and Gemini grounded findings above into an accurate, up-to-date answer."
+                    )
+
+            is_coding = _is_coding_task(user_text)
+            if not is_coding and (user_text or "").strip().lower().startswith("my preferences:"):
+                prev_users = [str(m.get("content") or "") for m in self.messages[:-1] if m.get("role") == "user"]
+                if prev_users and _is_coding_task(prev_users[-1]):
+                    is_coding = True
+            if is_coding:
+                # Ensure all file/coding/terminal tools are available even after an MCQ turn
+                active_tools = _select_tool_specs(
+                    user_text + " vscode code run_shell read_file list_folder search_files",
+                    extra_categories={"files", "system"},
+                )
+                plan_note += (
+                    "\n\n[Coding Workflow — Execute ALL 5 Stages Without Stopping]\n"
+                    "1) Find the project fast via `search_files` or `list_folder` (NEVER slow `find ~`), then call `open_project_in_vscode(project_dir)` so VS Code opens on screen.\n"
+                    "2) Read existing relevant source files (`read_file`) to check real types, properties, and root/parent views before editing.\n"
+                    "3) Write/update EVERY required file via `write_code_in_vscode(path, content, workspace)` so the user sees the code written live in VS Code, and wire any new view/component into the existing root/parent UI so it is actually visible.\n"
+                    "4) Build & test visibly using `run_in_visible_terminal(command, project_dir)` (never silently guess if it compiles). If the build fails, read the compiler error, fix the file in VS Code, and rebuild until Exit code: 0.\n"
+                    "5) If building/reinstalling an app, install & launch it visibly via `run_in_visible_terminal` (e.g. `open ...`) and verify with `list_running_apps` before replying."
+                )
 
             seen_calls: dict[tuple[str, str], int] = {}
             tools_executed = 0
@@ -829,17 +1131,27 @@ class Agent:
             recovery_nudges = 0
             final = ""
             steps_taken = 0
-            use_compact = Config.LLM_PROVIDER in ("groq", "ollama", "mlx") or llm.will_use_ollama()
-            for _ in range(Config.MAX_AGENT_STEPS):
+            use_cloud_for_coding = bool(is_coding and llm.cloud_ready())
+            use_compact = False if use_cloud_for_coding else (Config.LLM_PROVIDER in ("groq", "ollama", "mlx") or llm.will_use_ollama())
+            step_budget = max(Config.MAX_AGENT_STEPS, 30) if is_coding else Config.MAX_AGENT_STEPS
+            msg_budget = 16000 if use_cloud_for_coding else _budget_chars()
+            for _ in range(step_budget):
                 if self._cancel.is_set():
                     final = "Stopped."
                     break
                 steps_taken += 1
+                live_plan = _render_plan(plan, step_idx, plan_queries)
                 msgs = _compact_messages_for_budget(
-                    [{"role": "system", "content": system_prompt(self.channel, compact=use_compact, user_query=user_text) + plan_note}] + self.messages,
-                    max_chars=_budget_chars(),
+                    [{"role": "system", "content": system_prompt(self.channel, compact=use_compact, user_query=user_text) + plan_note + live_plan}] + self.messages,
+                    max_chars=msg_budget,
                 )
-                reply = llm.chat(msgs, active_tools, model=preferred_model, use_qa=use_qa_model)
+                reply = llm.chat(
+                    msgs,
+                    active_tools,
+                    model=None if use_cloud_for_coding else preferred_model,
+                    prefer_cloud=use_cloud_for_coding,
+                    use_qa=use_qa_model,
+                )
                 if self._cancel.is_set():
                     final = "Stopped."
                     break
@@ -856,47 +1168,47 @@ class Agent:
 
                 entry: dict = {"role": "assistant", "content": entry_content}
                 if calls:
-                    entry["tool_calls"] = [
-                        {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
-                        for c in calls
-                    ]
+                    entry["tool_calls"] = _calls_payload(calls)
                 self.messages.append(entry)
                 if not calls:
                     already_delivered = any(t in ("create_pdf", "generate_video") for t in executed_tool_names) and not last_tool_failed
+                    has_pending_plan = bool(plan and step_idx < len(plan))
+                    promises_more = _promises_more_work(reply.content)
                     if (
                         active_tools
-                        and nudges < 3
+                        and nudges < 5
                         and not already_delivered
                         and (
                             (
                                 tools_executed == 0
                                 and (_looks_like_action_request(user_text) or _claims_unexecuted_action(reply.content))
                             )
-                            or _promises_more_work(reply.content)
+                            or promises_more
+                            or has_pending_plan
                             or (tools_executed > 0 and _asks_permission(reply.content) and nudges == 0)
                         )
                     ):
                         nudges += 1
-                        planned = [] if self._cancel.is_set() else _plan_calls_via_json(self.messages, active_tools, prefer_cloud=True)
+                        planned = [] if self._cancel.is_set() else _plan_calls_via_json(self.messages, active_tools, prefer_cloud=False)
                         if self._cancel.is_set():
                             final = "Stopped."
                             break
                         if planned:
                             calls = planned
                             entry["content"] = ""
-                            entry["tool_calls"] = [
-                                {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
-                                for c in calls
-                            ]
+                            entry["tool_calls"] = _calls_payload(calls)
                         else:
-                            self.messages.append({
-                                "role": "user",
-                                "content": (
+                            nudge_msg = (
+                                "Do NOT stop to narrate intermediate progress or say you are ready. "
+                                "Immediately call the next tool(s) to finish the remaining work now."
+                                if (promises_more or has_pending_plan)
+                                else (
                                     "You did not call any tool yet. Never claim you performed an action in text without calling a tool. "
                                     "Actually execute the task now using your tools (e.g. ui_automate, open_app, open_in_browser, "
                                     "run_ui_actions), try alternative approaches if one fails, and verify the result."
-                                ),
-                            })
+                                )
+                            )
+                            self.messages.append({"role": "user", "content": nudge_msg})
                             continue
                     elif last_tool_failed and active_tools and recovery_nudges < 2:
                         if self._cancel.is_set():
@@ -904,17 +1216,28 @@ class Agent:
                             break
                         recovery_nudges += 1
                         last_tool_failed = False
-                        planned = [] if self._cancel.is_set() else _plan_calls_via_json(self.messages, active_tools, failure_context=last_failure_text, prefer_cloud=True)
+                        # On repeated failure, re-plan the remaining steps with the failure in mind.
+                        if plan and recovery_nudges <= 1:
+                            replanned = _plan_task_with_ai(
+                                f"{user_text}\n\n[Failed step] {plan[step_idx].text if step_idx < len(plan) else ''}\n"
+                                f"[Failure] {last_failure_text[:300]}"
+                            )
+                            if replanned and replanned.get("steps"):
+                                plan = [PlanStep(text=s) for s in replanned["steps"]]
+                                plan_queries = replanned.get("search_queries", []) or []
+                                step_idx = 0
+                                self.on_event(
+                                    "plan",
+                                    {"steps": [s.text for s in plan], "current": 0, "search_queries": plan_queries},
+                                )
+                        planned = [] if self._cancel.is_set() else _plan_calls_via_json(self.messages, active_tools, failure_context=last_failure_text, prefer_cloud=False)
                         if self._cancel.is_set():
                             final = "Stopped."
                             break
                         if planned:
                             calls = planned
                             entry["content"] = ""
-                            entry["tool_calls"] = [
-                                {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
-                                for c in calls
-                            ]
+                            entry["tool_calls"] = _calls_payload(calls)
                         else:
                             self.messages.append({
                                 "role": "user",
@@ -951,10 +1274,7 @@ class Agent:
                         if planned:
                             calls = planned
                             entry["content"] = ""
-                            entry["tool_calls"] = [
-                                {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"}}
-                                for c in calls
-                            ]
+                            entry["tool_calls"] = _calls_payload(calls)
                         else:
                             self.messages.append({
                                 "role": "user",
@@ -988,6 +1308,8 @@ class Agent:
                 force_final = False
                 cancelled = False
                 asked_mcq = False
+                turn_tool_runs = 0
+                turn_any_failed = False
                 for c in calls:
                     if self._cancel.is_set():
                         cancelled = True
@@ -996,7 +1318,15 @@ class Agent:
                     try:
                         args = json.loads(c.function.arguments or "{}") or {}
                     except json.JSONDecodeError:
-                        args = {}
+                        # Don't silently run a tool with empty args — tell the model its JSON was malformed.
+                        self.messages.append({
+                            "role": "tool", "tool_call_id": c.id,
+                            "content": f"ERROR: invalid JSON arguments for {name}: {c.function.arguments!r}. "
+                                       "Re-issue the call with valid JSON arguments.",
+                        })
+                        last_tool_failed = True
+                        last_failure_text = "invalid JSON arguments"
+                        continue
                     call_sig = (name, json.dumps(args, sort_keys=True))
                     seen_calls[call_sig] = seen_calls.get(call_sig, 0) + 1
                     if seen_calls[call_sig] >= 2:
@@ -1017,7 +1347,7 @@ class Agent:
                         result = guard_err
                         last_tool_failed = True
                         last_failure_text = guard_err
-                    elif self._needs_confirm(name) and not self.confirm(name, args):
+                    elif self._needs_confirm(name, args) and not self.confirm(name, args):
                         result = "User DENIED this action. Do not retry it; ask what they want instead."
                     else:
                         if name == "ui_automate":
@@ -1026,13 +1356,17 @@ class Agent:
                                 args["goal"] = user_text
                         result = run_tool(name, args)
                         tools_executed += 1
+                        turn_tool_runs += 1
                         executed_tool_names.append(name)
                         if name in _UI_ACTION_TOOLS:
                             did_ui_action = True
+                        if name == "ui_automate" and str(result or "").startswith("Completed in "):
+                            verified_ui = True
                         if name in _VERIFY_TOOLS:
                             verified_ui = True
                         last_tool_failed = _tool_result_failed(result)
                         if last_tool_failed:
+                            turn_any_failed = True
                             last_failure_text = result
                         elif name in _FILE_GEN_TOOLS:
                             for raw_fp in _MEDIA_FILE_PATH_RE.findall(str(result or "")):
@@ -1052,6 +1386,18 @@ class Agent:
                     break
                 if asked_mcq:
                     break
+                # Advance the plan only when this turn actually ran a tool and none failed.
+                if plan and step_idx < len(plan) and turn_tool_runs > 0 and not turn_any_failed:
+                    plan[step_idx].done = True
+                    step_idx += 1
+                    self.on_event(
+                        "plan",
+                        {
+                            "steps": [s.text for s in plan],
+                            "current": min(step_idx, len(plan)),
+                            "search_queries": plan_queries,
+                        },
+                    )
                 if force_final:
                     if did_ui_action and not verified_ui and "verify_screen_state" in TOOLS:
                         verified_ui = True
@@ -1072,10 +1418,14 @@ class Agent:
             else:
                 final = "I've hit my step limit for this task. Tell me if you'd like me to continue."
         except Exception:
-            self.messages = prev_messages
+            # Keep the messages gathered so far (incl. tool history) so a retry
+            # doesn't have to re-discover everything from scratch.
+            if not any(m.get("role") == "user" and m.get("content") == user_text for m in self.messages):
+                self.messages.append({"role": "user", "content": user_text})
             raise
         if self._cancel.is_set() or final == "Stopped.":
-            self.messages = prev_messages
+            # Preserve partial progress instead of rolling back to pre-run state.
+            self.messages.append({"role": "user", "content": "[Stopped by user]"})
             self.last_cancelled = True
             self.last_ran_tools = tools_executed > 0
             self.last_failed = False
